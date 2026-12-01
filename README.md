@@ -42,7 +42,7 @@ source .venv/bin/activate
 Prefer a single file? [Build a zipapp](docs/testing.md#build-and-check-the-packages)
 and use `python3 resource-lease.pyz` in place of `resource-lease`.
 
-## Run a clean emulator
+## Lease a clean emulator
 
 Set up the local account once with your installed SDK and JDK:
 
@@ -50,27 +50,33 @@ Set up the local account once with your installed SDK and JDK:
 resource-lease android configure --sdk "$ANDROID_HOME" --java-home "$JAVA_HOME"
 ```
 
-Pick an exact package from the list, then run a foreground command:
+Pick an exact package from the list. Use a new private receipt path for
+each new lease, and keep the same receipt if an acquire reply is lost:
 
 ```sh
 resource-lease android list
-resource-lease android run \
+lease="$HOME/.local/state/resource-lease/job-42.lease.json"
+resource-lease android acquire \
   --image 'system-images;android-36.1;google_apis_playstore;arm64-v8a' \
-  -- adb shell getprop ro.build.version.sdk
+  --lease "$lease"
+resource-lease android exec --lease "$lease" -- adb shell getprop ro.build.version.sdk_full
+resource-lease android exec --lease "$lease" -- adb shell getprop ro.product.cpu.abi
+resource-lease android release --lease "$lease"
 ```
 
-The fourth request waits when three runs are using this local launcher.
-Press Ctrl+C to cancel. Every launch has a new AVD and an owned ADB server;
-the command gets the exact device through `ANDROID_SERIAL` and
-`ADB_SERVER_SOCKET`. When the command finishes, the lease stops and cleans
-up its emulator. Use an SDK hardware profile with `--device` if your image
-requires it. Do not detach work or run SDK commands outside the lease to
-work around the queue.
+Both commands use the same emulator and private ADB server. Exiting
+`exec` does not close the lease. If work takes longer, have the caller
+run `resource-lease android renew --lease "$lease"` at least every 40
+seconds while the lease is in use. After 120 seconds without renewal, the
+lease expires and starts cleanup. Do not detach work from `exec`.
 
-The limit applies to requests through `resource-lease android run`, not to
-manual Android Studio devices or the older `--root` pool interface. Do not
-delete host admission state to recover from uncertain cleanup. See the
-[clean launch reference](docs/reference.md#clean-android-launch).
+The fourth request waits when three places are in use, including boot
+and teardown. Press Ctrl+C to cancel a waiting acquisition. `inspect`
+reads status without renewing; use `--device` on `acquire` for an SDK
+hardware profile when needed. Manual Android Studio devices and the
+older `--root` interface are outside this limit. Do not delete host state
+to recover from uncertain cleanup.
+[Clean lease reference](docs/reference.md#clean-android-launch).
 
 ## Existing pool interface
 

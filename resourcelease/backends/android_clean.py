@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import os
 from pathlib import Path
 from threading import Event
 from typing import Iterator
@@ -13,24 +12,13 @@ from resourcelease.service import Busy, Guard
 from .android import (
     AndroidBackend, AndroidResource, MAX_EMULATOR_PORT, _assert_ports_free, _parse_options,
 )
-from .android_adb import OwnedAdb
+from .android_adb import OwnedAdb, reserve_listener
 from .android_images import InstalledImage, installed_image
 from .android_placement import AndroidPlacement
 
 
 # Beyond the SDK's default shared-server scan (guest ADB ports 5555..5585).
 FIRST_PRIVATE_CONSOLE_PORT = 5586
-
-
-def payload_environment(
-    sdk_root: Path, adb: OwnedAdb, resource: AndroidResource,
-) -> dict[str, str]:
-    environment = adb.environment(os.environ, adb.port, serial=resource.endpoint["adb_serial"])
-    environment["ANDROID_HOME"] = environment["ANDROID_SDK_ROOT"] = str(sdk_root)
-    environment["PATH"] = os.pathsep.join((
-        str(sdk_root / "platform-tools"), environment.get("PATH", os.defpath),
-    ))
-    return environment
 
 
 @contextmanager
@@ -64,6 +52,8 @@ def clean_android(
         except OSError as error:
             raise QuarantineError("could not establish physical guard ownership") from error
         adb = None
+        listener = None
+        adb_guard = None
         resource = None
         unsafe = False
         started = False
@@ -73,7 +63,8 @@ def clean_android(
                 started = True
                 if installed_image(sdk_root, image.package) != image:
                     raise LeaseError("selected Android system image changed while waiting")
-                adb = OwnedAdb.start(options.adb, generation, cancelled)
+                listener, adb_guard = reserve_listener(guards, request, cancelled)
+                adb = OwnedAdb.start(options.adb, generation, cancelled, listener)
                 resource = backend.start(slot, generation, cancelled, owned_adb=adb)
                 if installed_image(sdk_root, image.package) != image:
                     raise LeaseError("selected Android system image changed during startup")
@@ -87,10 +78,14 @@ def clean_android(
                     raise
             finally:
                 failures = []
-                for child in (resource, adb):
-                    if child is not None:
+                for cleanup in (
+                    resource.stop if resource is not None else None,
+                    adb.stop if adb is not None else None,
+                    listener.close if listener is not None else None,
+                ):
+                    if cleanup is not None:
                         try:
-                            child.stop()
+                            cleanup()
                         except BaseException as error:
                             failures.append(error)
                 if failures:
@@ -98,10 +93,16 @@ def clean_android(
                 if not unsafe:
                     try:
                         guard.clear()
+                        if adb_guard is not None:
+                            adb_guard.clear()
                     except OSError as error:
                         raise QuarantineError("failed to clear owned guard after cleanup") from error
         finally:
-            guard.__exit__(None, None, None)
+            try:
+                if adb_guard is not None:
+                    adb_guard.__exit__(None, None, None)
+            finally:
+                guard.__exit__(None, None, None)
         if started:
             return
     raise LeaseError("no checked Android console/ADB/transport port group is available")

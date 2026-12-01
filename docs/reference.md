@@ -7,29 +7,61 @@ Python 3.11+ and POSIX file locking are required. It does not install itself.
 
 ## Clean Android launch
 
-`android configure --sdk PATH --java-home PATH` initializes a private
-authority under the operating-system account's home. It will not overwrite
-existing state. `android list` prints exact installed package IDs from that
-SDK. This inventory does not claim each image has booted or is suitable
-for a particular project. `android run --image PACKAGE [--device SDK_ID]
--- COMMAND [ARG ...]` retains the exact package binding while waiting.
-An absent, replaced or invalid selected package fails without downloading
-an SDK component or falling back to a different package.
+`android configure --sdk PATH --java-home PATH` initializes the private
+authority under the operating-system account's home. The same call can
+explicitly upgrade the previous foreground-launch database only when it
+has no requests or generations and the SDK/JDK paths match. It will not
+automatically migrate on `acquire`. An old executable cannot operate on
+the upgraded authority. Do not replace the database with an empty one to
+recover or roll back.
 
-Each client owns its direct children; it enqueues once, renews the waiting
-request while alive, and admits the oldest waiting request only within the
-shared three-run budget. Waiting past a cancellation never starts an AVD.
-Boot, command execution and teardown count until cleanup is confirmed.
-An abrupt loss of ownership keeps a reservation counted; stopping another
-emulator or clearing the database is not evidence of cleanup. Missing
-admission state is an error, not another budget to initialize automatically.
-Caller environment and current directory do not select a second authority.
+`android list` prints exact installed package IDs, not a compatibility
+promise for every image. Use these commands with a private receipt file:
 
-The command receives `ANDROID_SERIAL` and `ADB_SERVER_SOCKET` for the
-lease's owned local ADB. It must finish all its device work before returning.
-The runner is not a sandbox and does not support detached commands. It
-uses live SDK child handles rather than issuing `adb emu kill`; it does not
-own the machine's default ADB server or manually launched devices.
+| Command | Behavior |
+| --- | --- |
+| `android acquire --image PACKAGE [--device SDK_ID] --lease FILE [--wait SECONDS]` | Atomically registers one waiting request for the receipt. A repeat with the same receipt and image/profile observes the original request. Waits up to 300 seconds by default, then requests cancellation if still pending. No substitution or download for a missing, invalid or changed package. |
+| `android exec --lease FILE -- COMMAND [ARG ...]` | Runs one foreground command with the lease's `ANDROID_SERIAL`, `ADB_SERVER_SOCKET` and SDK PATH. Returns its exit status without releasing or renewing. There can be only one live command per lease. |
+| `android inspect --lease FILE` | Reports status, without renewing or starting anything. |
+| `android renew --lease FILE` | Extends a still-active lease to 120 seconds. Renew at least every 40 seconds while working. |
+| `android cancel --lease FILE [--wait SECONDS]` | Cancels a waiting or booting request. For an active lease use `release`. |
+| `android release --lease FILE [--wait SECONDS]` | Fences the endpoint and waits for cleanup, up to 120 seconds by default. A pending or unverified cleanup returns nonzero. |
+
+The JSON status contains `id`, `generation`, `image`, `state`, `endpoint`,
+`expires_in` and `cleanup_pending`. Only an active lease with a live
+supervisor has an endpoint; `endpoint.adb_serial` and
+`endpoint.adb_server_socket` describe the same owned device. The receipt
+is never included in status. Keep it private and separate from evidence.
+A terminal receipt cannot create a second lease. A missing receipt file is
+a request for a new lease, so do not remove it while it may still own work.
+`exec`
+inherits caller arguments and streams and is not a sandbox; do not
+daemonize or use its device endpoint outside the lease.
+
+Device adapters launched by `exec` can revalidate the current command with
+`android inspect --owned-command --lease "$RESOURCE_LEASE_ANDROID_RECEIPT"`.
+The inherited `RESOURCE_LEASE_ANDROID_COMMAND` is private command proof;
+do not store it in evidence or copy it to another process tree. That
+inspection must fail outside the current command, after expiry or loss of
+ownership, and does not renew. An adapter with separately supervised native
+children writes `B` to the inherited `RESOURCE_LEASE_ANDROID_UNSAFE_FD`
+before starting its native process scope, then `C` only after verifying
+that the scope has stopped. At most one scope per `exec` is supported.
+An incomplete or malformed sequence (including `!` for explicit
+uncertainty) fences the lease and requests quarantine. Use no bytes for a
+command that does not open such a scope; a nonzero result after confirmed
+settlement does not by itself imply unknown cleanup.
+
+Independent callers share one FIFO and three places. A per-lease process
+owns the SDK children and physical guards, independent of individual CLI
+calls. The private loopback ADB listener uses the same physical-port
+interlock as the four emulator/transport ports. A listener port with an
+unresolved marker is not reused, even when the socket can be bound.
+Boot, use and teardown occupy a place until cleanup is verified.
+Expiry, cancelled boot, and release drain owned work before teardown.
+If an owner or command disappears without verifiable cleanup, the endpoint
+is fenced and the reservation stays counted. This route does not adopt
+PIDs, stop the default ADB server, or control manually launched devices.
 
 ## Pool quick start
 

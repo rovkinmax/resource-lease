@@ -1,6 +1,7 @@
 """An owned loopback ADB server for one disposable Android run."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -9,8 +10,9 @@ from threading import Event
 import time
 from typing import Mapping
 
-from resourcelease.model import LeaseError
+from resourcelease.model import LeaseError, QuarantineError
 from resourcelease.process import CommandCancelled, ManagedProcess, launch_child, run_command
+from resourcelease.service import Busy, Guard
 
 
 _OVERRIDES = (
@@ -20,9 +22,40 @@ _OVERRIDES = (
 )
 
 
+def reserve_listener(guards: Path, request: str, cancelled: Event) -> tuple[socket.socket, Guard]:
+    for _ in range(16):
+        if cancelled.is_set():
+            raise CommandCancelled("ADB startup cancelled")
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        claimed = False
+        try:
+            try:
+                listener.bind(("127.0.0.1", 0))
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    continue
+                raise
+            port = listener.getsockname()[1]
+            if port == 5037:
+                continue
+            guard = Guard(guards, (f"tcp-port:{port}",), "android-clean-v1", request)
+            try:
+                guard.__enter__()
+            except (Busy, QuarantineError):
+                # A free socket is not proof that the previous command stopped.
+                continue
+            except OSError as error:
+                raise QuarantineError("could not establish private ADB port ownership") from error
+            claimed = True
+            return listener, guard
+        finally:
+            if not claimed:
+                listener.close()
+    raise LeaseError("no checked private ADB server port is available")
+
+
 class OwnedAdb:
     def __init__(self, listener: socket.socket, child: ManagedProcess, home: Path):
-        self._listener = listener
         self.child = child
         self.home = home
         self.port = listener.getsockname()[1]
@@ -45,36 +78,31 @@ class OwnedAdb:
         return result
 
     @classmethod
-    def start(cls, executable: Path, generation: Path, cancelled: Event) -> OwnedAdb:
+    def start(
+        cls, executable: Path, generation: Path, cancelled: Event, listener: socket.socket,
+    ) -> OwnedAdb:
         if cancelled.is_set():
             raise CommandCancelled("ADB startup cancelled")
+        listener.listen()
         home = generation / "adb-home"
         home.mkdir(mode=0o700)
         keys = home / ".android"
         keys.mkdir(mode=0o700)
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            fd = listener.fileno()
-            port = listener.getsockname()[1]
-            environment = cls.environment(os.environ, port)
-            environment.update(HOME=str(home), ANDROID_USER_HOME=str(home))
-            generated = run_command(
-                [executable, "keygen", keys / "adbkey"], env=environment,
-                timeout=10, log_path=generation / "adb-keygen.log", cancelled=cancelled,
-            )
-            if generated.returncode != 0 or not all(
-                (keys / name).is_file() for name in ("adbkey", "adbkey.pub")
-            ):
-                raise LeaseError("could not generate disposable ADB keys")
-            child = launch_child(
-                [executable, "-L", f"acceptfd:{fd}", "server", "nodaemon"],
-                env=environment, pass_fds=(fd,), log_path=generation / "adb-server.log",
-            )
-        except BaseException:
-            listener.close()
-            raise
+        fd = listener.fileno()
+        environment = cls.environment(os.environ, listener.getsockname()[1])
+        environment.update(HOME=str(home), ANDROID_USER_HOME=str(home))
+        generated = run_command(
+            [executable, "keygen", keys / "adbkey"], env=environment,
+            timeout=10, log_path=generation / "adb-keygen.log", cancelled=cancelled,
+        )
+        if generated.returncode != 0 or not all(
+            (keys / name).is_file() for name in ("adbkey", "adbkey.pub")
+        ):
+            raise LeaseError("could not generate disposable ADB keys")
+        child = launch_child(
+            [executable, "-L", f"acceptfd:{fd}", "server", "nodaemon"],
+            env=environment, pass_fds=(fd,), log_path=generation / "adb-server.log",
+        )
         owned = cls(listener, child, home)
         try:
             deadline = time.monotonic() + 8.0
@@ -92,7 +120,10 @@ class OwnedAdb:
                 cancelled.wait(0.05)
             raise CommandCancelled("ADB startup cancelled")
         except BaseException:
-            owned.stop()
+            try:
+                owned.stop()
+            except BaseException as error:
+                raise QuarantineError("owned ADB startup did not clean up") from error
             raise
 
     def emulator_environment(
@@ -131,7 +162,4 @@ class OwnedAdb:
             raise LeaseError("isolated ADB server did not contain exactly the expected device")
 
     def stop(self) -> None:
-        try:
-            self.child.stop()
-        finally:
-            self._listener.close()
+        self.child.stop()

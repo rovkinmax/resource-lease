@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import errno
 import hashlib
 import json
@@ -11,13 +13,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, current_thread
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from resourcelease.admission import Admission
-from resourcelease.android_cli import main
+from resourcelease.android_cli import _acquire, _read_receipt, main
 from resourcelease.android_lease_store import AndroidLeases, Receipt
 from resourcelease.backends import android_adb
 from resourcelease.backends.android_images import installed_image
@@ -34,6 +37,81 @@ import sys
 from resourcelease.android_cli import main
 raise SystemExit(main(sys.argv[2:], home=Path(sys.argv[1])))
 """
+
+
+class AndroidReceiptPublicationTests(unittest.TestCase):
+    def test_same_path_contenders_register_the_published_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "lease.json"
+            args = SimpleNamespace(lease=path, image=PACKAGE, device=None, wait=0)
+            blocked = Event()
+            proceed = Event()
+            coordinator = current_thread()
+            fdopen = os.fdopen
+            db = Mock()
+            db.lookup.return_value = None
+            db.poll_acquire.return_value = ({}, False)
+
+            def pause_writer(*args, **kwargs):
+                if current_thread() is not coordinator:
+                    blocked.set()
+                    if not proceed.wait(10):
+                        raise TimeoutError("receipt writer was not resumed")
+                return fdopen(*args, **kwargs)
+
+            with (
+                patch("resourcelease.cli.os.fdopen", side_effect=pause_writer),
+                patch("resourcelease.android_cli.installed_image", return_value=SimpleNamespace(package=PACKAGE)),
+                patch("resourcelease.android_cli.asdict", return_value={}),
+                patch("resourcelease.android_cli._cancelled", side_effect=lambda: nullcontext(Event())),
+                patch("resourcelease.android_cli.snapshot", return_value={"state": "active"}),
+                patch("resourcelease.android_cli._print"),
+                ThreadPoolExecutor(max_workers=1) as executor,
+            ):
+                first = executor.submit(_acquire, args, root, root, root, root, db)
+                try:
+                    self.assertTrue(blocked.wait(10))
+                    self.assertFalse(path.exists())
+                    self.assertEqual(_acquire(args, root, root, root, root, db), 0)
+                    published = _read_receipt(path)
+                finally:
+                    proceed.set()
+                self.assertEqual(first.result(timeout=10), 0)
+            self.assertEqual([call.args[0] for call in db.register.call_args_list], [published, published])
+            self.assertEqual(_read_receipt(path).id, published.id)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(root.iterdir()), [path])
+
+    def test_process_exit_before_publication_leaves_final_name_available(self):
+        child = """
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from resourcelease.cli import write_private_receipt
+with patch("resourcelease.cli.os.fdopen", side_effect=lambda *args: os._exit(42)):
+    write_private_receipt(Path(sys.argv[1]), {})
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lease.json"
+            result = subprocess.run([sys.executable, "-c", child, str(path)], timeout=10)
+            self.assertEqual(result.returncode, 42)
+            self.assertFalse(path.exists())
+            original = Receipt.create(PACKAGE, None)
+            write_private_receipt(path, original.document())
+            with self.assertRaises(FileExistsError):
+                write_private_receipt(path, Receipt.create(PACKAGE, None).document())
+            self.assertEqual(_read_receipt(path).id, original.id)
+
+    def test_existing_invalid_bytes_are_not_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lease.json"
+            path.touch(mode=0o600)
+            path.write_bytes(b"invalid receipt")
+            with self.assertRaises(FileExistsError):
+                write_private_receipt(path, Receipt.create(PACKAGE, None).document())
+            self.assertEqual(path.read_bytes(), b"invalid receipt")
 
 
 class RetiredAndroidRunTests(unittest.TestCase):

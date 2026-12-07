@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 from .model import Config, LeaseError, MAX_RECORD, TERMINAL, number
@@ -42,13 +43,18 @@ def receipt(store, path, owner, capability):
 
 
 def write_private_receipt(path: Path, result: dict) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "w") as stream:
-        stream.write(canonical(result) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
     parent = os.open(path.parent, os.O_RDONLY)
     try:
+        descriptor, staged = tempfile.mkstemp(prefix=".resource-lease-receipt-", dir=path.parent)
+        try:
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write(canonical(result) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish complete bytes without replacing any existing destination.
+            os.link(staged, path)
+        finally:
+            os.unlink(staged)
         os.fsync(parent)
     finally:
         os.close(parent)

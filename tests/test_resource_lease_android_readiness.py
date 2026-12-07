@@ -35,11 +35,11 @@ class AndroidReadinessScriptTests(unittest.TestCase):
             executable.chmod(0o700)
         self.token = "ab0123456789"
 
-    def run_probe(self, *, clean=True, prefix="", **environment):
+    def run_probe(self, *, prefix="", **environment):
         return subprocess.run(
             [
                 "/bin/sh", "-c", prefix + _READINESS_SCRIPT, "resource-lease-ready",
-                str(self.storage), "1" if clean else "0", self.token,
+                str(self.storage), self.token,
             ],
             env={**os.environ, "PATH": f"{self.tools}:{os.environ['PATH']}", **environment},
             capture_output=True, text=True, timeout=5, check=False,
@@ -61,13 +61,6 @@ class AndroidReadinessScriptTests(unittest.TestCase):
         result = self.run_probe()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Download not ready", result.stderr)
-        self.assertFalse(self.download.exists())
-        self.assert_no_probe()
-
-    def test_persistent_round_trip_does_not_recreate_download(self):
-        self.download.rmdir()
-        result = self.run_probe(clean=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.download.exists())
         self.assert_no_probe()
 

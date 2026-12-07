@@ -6,15 +6,14 @@ from pathlib import Path
 from threading import Event
 from typing import Iterator
 
-from resourcelease.model import LeaseError, QuarantineError, Slot
-from resourcelease.service import Busy, Guard
+from resourcelease.model import LeaseError, QuarantineError
+from resourcelease.guard import Busy, Guard
 
 from .android import (
-    AndroidBackend, AndroidResource, MAX_EMULATOR_PORT, _assert_ports_free, _parse_options,
+    AndroidBackend, AndroidResource, MAX_EMULATOR_PORT, _assert_ports_free, clean_options,
 )
 from .android_adb import OwnedAdb, reserve_listener
 from .android_images import InstalledImage, installed_image
-from .android_placement import AndroidPlacement
 
 
 # Beyond the SDK's default shared-server scan (guest ADB ports 5555..5585).
@@ -32,15 +31,11 @@ def clean_android(
     generation: Path,
     request: str,
     cancelled: Event,
+    headless: bool,
 ) -> Iterator[tuple[AndroidResource, OwnedAdb]]:
-    backend = AndroidBackend(placement=AndroidPlacement(guards))
+    backend = AndroidBackend()
     for port in range(FIRST_PRIVATE_CONSOLE_PORT, MAX_EMULATOR_PORT + 1, 2):
-        slot = Slot("clean", ("clean",), "android", {
-            "sdk_root": str(sdk_root), "java_home": str(java_home),
-            "system_image": image.package, "console_port": port,
-            **({"device_profile": device} if device is not None else {}),
-        })
-        options = _parse_options(slot)
+        options = clean_options(sdk_root, java_home, image.package, device, port)
         guard = Guard(
             guards, tuple(f"tcp-port:{p}" for p in options.ports), "android-clean-v1", request,
         )
@@ -65,7 +60,7 @@ def clean_android(
                     raise LeaseError("selected Android system image changed while waiting")
                 listener, adb_guard = reserve_listener(guards, request, cancelled)
                 adb = OwnedAdb.start(options.adb, generation, cancelled, listener)
-                resource = backend.start(slot, generation, cancelled, owned_adb=adb)
+                resource = backend.start(options, generation, cancelled, owned_adb=adb, headless=headless)
                 if installed_image(sdk_root, image.package) != image:
                     raise LeaseError("selected Android system image changed during startup")
                 adb.assert_devices(resource.endpoint["adb_serial"])

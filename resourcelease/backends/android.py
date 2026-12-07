@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import errno
-import hashlib
-import math
 import os
 from pathlib import Path
 import re
@@ -17,17 +15,8 @@ from threading import Event, Lock
 from typing import Mapping
 import uuid
 
-from resourcelease.model import LeaseError, QuarantineError, Resource, Slot
+from resourcelease.model import LeaseError, QuarantineError
 from resourcelease.backends.android_adb import OwnedAdb
-from resourcelease.backends.android_state import (
-    PersistentAndroidState,
-    canonical_state_directory,
-    require_outside_generation,
-    state_identity,
-)
-from resourcelease.backends.android_maintenance import AndroidMaintenance
-from resourcelease.backends.android_placement import AndroidPlacement
-from resourcelease.namespace import default_guard_root
 from resourcelease.process import (
     CommandCancelled,
     CommandTimeout,
@@ -39,12 +28,7 @@ from resourcelease.process import (
 
 DEFAULT_MEMORY_MB = 2048
 DEFAULT_BOOT_TIMEOUT = 180.0
-MIN_EMULATOR_PORT = 5554
 MAX_EMULATOR_PORT = 5682
-MIN_MEMORY_MB = 512
-MAX_MEMORY_MB = 8192
-MIN_BOOT_TIMEOUT = 1.0
-MAX_BOOT_TIMEOUT = 1800.0
 COMMAND_TIMEOUT = 5.0
 PORT_RELEASE_TIMEOUT = 5.0
 PORT_POLL_INTERVAL = 0.1
@@ -52,18 +36,12 @@ SYSTEM_IMAGE = re.compile(
     r"system-images;android-[1-9][0-9]*(?:\.[0-9]+|-ext[1-9][0-9]*)?"
     r";[A-Za-z0-9_.+-]+;[A-Za-z0-9_.+-]+\Z"
 )
-ANDROID_OPTIONS = frozenset({
-    "sdk_root", "java_home", "system_image", "console_port", "memory_mb", "boot_timeout",
-    "state_mode", "state_directory", "device_profile",
-})
-ANDROID_REQUIRED = frozenset({"sdk_root", "java_home", "system_image", "console_port"})
 DEVICE_PROFILE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
 
 _READINESS_SCRIPT = r"""
 fail() { echo "$1" >&2; exit 1; }
 storage=$1
-require_download=$2
-token=$3
+token=$2
 package=$(pm path android) || fail "Package Manager not ready"
 case "$package" in package:*) ;; *) fail "Package Manager not ready";; esac
 primary=$(readlink -f "$storage" 2>/dev/null) ||
@@ -98,11 +76,8 @@ check_volume() (
     [ "$seen" = 1 ] && [ "$state" = mounted ] || fail "Primary storage not mounted"
 )
 check_volume || exit 1
-target=$storage
-if [ "$require_download" = 1 ]; then
-    target="$storage/Download"
-    [ -d "$target" ] || fail "Download not ready"
-fi
+target="$storage/Download"
+[ -d "$target" ] || fail "Download not ready"
 probe="$target/.resource-lease-ready-$token"
 (set -C; : > "$probe") 2>/dev/null || fail "Storage probe creation failed"
 trap 'rm -f "$probe"' 0
@@ -122,10 +97,7 @@ class _Options:
     console_port: int
     memory_mb: int
     boot_timeout: float
-    state_mode: str
-    state_directory: Path | None
     device_profile: str | None
-    image_identity: Mapping[str, object]
     avdmanager: Path
     emulator: Path
     adb: Path
@@ -173,23 +145,6 @@ class _Options:
         return environment
 
 
-def _number(value, label: str, minimum: float, maximum: float) -> float:
-    if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or not minimum <= value <= maximum):
-        raise LeaseError(f"Android {label} must be between {minimum:g} and {maximum:g}")
-    return float(value)
-
-
-def _path_option(options: Mapping[str, object], key: str) -> Path:
-    value = options.get(key)
-    if not isinstance(value, str) or not value.strip() or "\x00" in value:
-        raise LeaseError(f"Android option {key} must be a nonempty path")
-    try:
-        return Path(value).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise LeaseError(f"Android option {key} does not resolve to an installed path") from error
-
-
 def _executable(path: Path, label: str) -> Path:
     try:
         resolved = path.resolve(strict=True)
@@ -224,113 +179,14 @@ def _find_avdmanager(sdk_root: Path) -> Path:
     raise LeaseError(f"Android SDK has no installed command-line tools avdmanager: {tools}")
 
 
-def _system_image_identity(image_path: Path, package_id: str) -> dict[str, object]:
-    try:
-        resolved = image_path.resolve(strict=True)
-        info = resolved.stat()
-        if not stat.S_ISREG(info.st_mode):
-            raise LeaseError(f"Android system image is not a regular file: {image_path}")
-        properties_path = resolved.parent / "source.properties"
-        try:
-            properties_info = properties_path.lstat()
-        except FileNotFoundError:
-            properties_digest = None
-        else:
-            if (not stat.S_ISREG(properties_info.st_mode)
-                    or properties_info.st_size > 64 * 1024):
-                raise LeaseError("Android system image source.properties is unsafe or oversized")
-            properties = properties_path.read_bytes()
-            if len(properties) != properties_info.st_size or len(properties) > 64 * 1024:
-                raise LeaseError("Android system image source.properties changed during inspection")
-            properties_digest = hashlib.sha256(properties).hexdigest()
-    except LeaseError:
-        raise
-    except (OSError, RuntimeError) as error:
-        raise LeaseError(f"cannot identify installed Android system image: {package_id}") from error
-    return {
-        "package": package_id,
-        "path": str(resolved),
-        "size": info.st_size,
-        "mtime_ns": info.st_mtime_ns,
-        "source_properties_sha256": properties_digest,
-    }
-
-
-def _parse_options(slot: Slot) -> _Options:
-    options = slot.options
-    if not isinstance(options, Mapping):
-        raise LeaseError("Android backend options must be an object")
-    missing = ANDROID_REQUIRED.difference(options)
-    unexpected = set(options).difference(ANDROID_OPTIONS)
-    if missing:
-        raise LeaseError(f"Android backend options are missing: {', '.join(sorted(missing))}")
-    if unexpected:
-        raise LeaseError(f"unsupported Android backend options: {', '.join(sorted(unexpected))}")
-
-    device_profile = options.get("device_profile")
-    if "device_profile" in options and (
-        not isinstance(device_profile, str) or not DEVICE_PROFILE.fullmatch(device_profile)
-    ):
-        raise LeaseError("Android device_profile must be a stable SDK device ID")
-
-    state_mode = options.get("state_mode", "clean")
-    if not isinstance(state_mode, str) or state_mode not in {"clean", "persistent"}:
-        raise LeaseError("Android state_mode must be 'clean' or 'persistent'")
-    if state_mode == "persistent":
-        if "state_directory" not in options:
-            raise LeaseError("Android state_directory is required for persistent state_mode")
-        state_directory = canonical_state_directory(options["state_directory"])
-    else:
-        if "state_directory" in options:
-            raise LeaseError(
-                "Android state_directory is only valid with state_mode='persistent'"
-            )
-        state_directory = None
-
-    sdk_root = _path_option(options, "sdk_root")
-    java_home = _path_option(options, "java_home")
-    if not sdk_root.is_dir():
-        raise LeaseError(f"Android sdk_root is not a directory: {sdk_root}")
-    if not java_home.is_dir():
-        raise LeaseError(f"Android java_home is not a directory: {java_home}")
-    java = _executable(java_home / "bin" / "java", "Java runtime")
-    del java  # Validate the executable without invoking or supervising the JVM.
-
-    system_image = options.get("system_image")
-    if not isinstance(system_image, str) or not SYSTEM_IMAGE.fullmatch(system_image):
-        raise LeaseError("Android system_image must be an installed SDK package ID")
-    _, api, flavor, abi = system_image.split(";")
-    image_path = sdk_root / "system-images" / api / flavor / abi / "system.img"
-    image_identity = _system_image_identity(image_path, system_image)
-
-    port = options.get("console_port")
-    if (isinstance(port, bool) or not isinstance(port, int)
-            or not MIN_EMULATOR_PORT <= port <= MAX_EMULATOR_PORT or port % 2):
-        raise LeaseError(
-            f"Android console_port must be an even port in "
-            f"{MIN_EMULATOR_PORT}..{MAX_EMULATOR_PORT}"
-        )
-    memory = options.get("memory_mb", DEFAULT_MEMORY_MB)
-    if (isinstance(memory, bool) or not isinstance(memory, int)
-            or not MIN_MEMORY_MB <= memory <= MAX_MEMORY_MB):
-        raise LeaseError(
-            f"Android memory_mb must be an integer in {MIN_MEMORY_MB}..{MAX_MEMORY_MB}"
-        )
-    timeout = _number(
-        options.get("boot_timeout", DEFAULT_BOOT_TIMEOUT),
-        "boot_timeout",
-        MIN_BOOT_TIMEOUT,
-        MAX_BOOT_TIMEOUT,
-    )
-
-    avdmanager = _find_avdmanager(sdk_root)
-    emulator = _executable(sdk_root / "emulator" / "emulator", "emulator")
-    adb = _executable(sdk_root / "platform-tools" / "adb", "adb")
-    netsimd = _executable(sdk_root / "emulator" / "netsimd", "netsimd")
+def clean_options(sdk_root: Path, java_home: Path, image: str, device: str | None, port: int) -> _Options:
+    _executable(java_home / "bin" / "java", "Java runtime")
     return _Options(
-        sdk_root, java_home, system_image, port, memory, timeout, state_mode,
-        state_directory, device_profile, image_identity,
-        avdmanager, emulator, adb, netsimd,
+        sdk_root, java_home, image, port, DEFAULT_MEMORY_MB, DEFAULT_BOOT_TIMEOUT, device,
+        _find_avdmanager(sdk_root),
+        _executable(sdk_root / "emulator" / "emulator", "emulator"),
+        _executable(sdk_root / "platform-tools" / "adb", "adb"),
+        _executable(sdk_root / "emulator" / "netsimd", "netsimd"),
     )
 
 
@@ -487,81 +343,16 @@ def _command_error(label: str, result, timeout: float | None = None) -> LeaseErr
 
 
 class AndroidBackend:
-    """Supervise an SDK-owned disposable or explicitly persistent AVD."""
-
-    def __init__(self, *, placement: AndroidPlacement | None = None):
-        self.placement = placement if placement is not None else AndroidPlacement(default_guard_root())
-
-    def maintenance(self, slot: Slot) -> AndroidMaintenance:
-        options = _parse_options(slot)
-        if options.state_mode != "persistent" or options.state_directory is None:
-            raise LeaseError("state maintenance requires a persistent Android slot")
-        return AndroidMaintenance(
-            options.state_directory, system_image=options.system_image,
-            image_identity=options.image_identity, memory_mb=options.memory_mb,
-            device_profile=options.device_profile, placement=self.placement,
-        )
-
-    def maintenance_key(self, slot: Slot) -> str:
-        options = _parse_options(slot)
-        if options.state_mode != "persistent" or options.state_directory is None:
-            raise LeaseError("state maintenance requires a persistent Android slot")
-        return f"android-state:{state_identity(options.state_directory)}"
-
-    def keys(self, slot: Slot) -> tuple[str, ...]:
-        options = _parse_options(slot)
-        keys = [f"tcp-port:{port}" for port in options.ports]
-        if options.state_mode == "persistent":
-            assert options.state_directory is not None
-            keys.append(f"android-state:{state_identity(options.state_directory)}")
-        return tuple(keys)
+    """Supervise an SDK-owned disposable AVD."""
 
     def start(
-        self, slot: Slot, directory: Path, cancelled: Event, *, owned_adb: OwnedAdb | None = None,
-    ) -> "AndroidResource":
-        options = _parse_options(slot)
+        self, options: _Options, directory: Path, cancelled: Event, *, owned_adb: OwnedAdb, headless: bool,
+    ) -> AndroidResource:
         generation = _require_generation(directory)
         _assert_ports_free(options)
-        persistent_state = None
-        maintenance = None
-        if options.state_mode == "persistent":
-            if cancelled.is_set():
-                raise LeaseError("Android resource start cancelled before state preparation")
-            assert options.state_directory is not None
-            require_outside_generation(options.state_directory, generation)
-            maintenance = self.maintenance(slot)
-            with self.placement.transaction():
-                maintenance.check_start()
-                persistent_state = PersistentAndroidState.prepare(
-                    options.state_directory,
-                    system_image=options.system_image,
-                    image_identity=options.image_identity,
-                    memory_mb=options.memory_mb,
-                    device_profile=options.device_profile,
-                    placement=self.placement,
-                )
-            private_home = persistent_state.private_home
-            avd_home = persistent_state.avd_home
-            marker = None
-            avd_name = persistent_state.avd_name
-            avd_path = persistent_state.avd_path
-            create_avd = not persistent_state.complete
-            if create_avd:
-                locator = avd_home / f"{avd_name}.ini"
-                if (avd_path.exists() or avd_path.is_symlink()
-                        or locator.exists() or locator.is_symlink()):
-                    raise LeaseError(
-                        "incomplete persistent Android AVD found; preserving state"
-                    )
-        else:
-            private_home, avd_home, marker = _create_private_home(generation)
-            avd_name = f"resource_lease_{uuid.uuid4().hex[:16]}"
-            avd_path = avd_home / f"{avd_name}.avd"
-            create_avd = True
-        if persistent_state is not None:
-            runtime_home, _, marker = _create_private_home(generation)
-        else:
-            runtime_home = private_home
+        private_home, avd_home, marker = _create_private_home(generation)
+        avd_name = f"resource_lease_{uuid.uuid4().hex[:16]}"
+        avd_path = avd_home / f"{avd_name}.avd"
         environment = options.environment(private_home, avd_home)
         avdmanager_log = generation / "android-avdmanager.log"
         emulator_log = generation / "android-emulator.log"
@@ -570,9 +361,8 @@ class AndroidBackend:
         netsimd: ManagedProcess | None = None
 
         try:
-            if owned_adb is not None:
-                environment = owned_adb.emulator_environment(environment, private_home)
-            temporary = runtime_home / "netsim-tmp"
+            environment = owned_adb.emulator_environment(environment, private_home)
+            temporary = private_home / "netsim-tmp"
             temporary.mkdir(mode=0o700)
             child_environment = {
                 key: value for key, value in environment.items()
@@ -581,30 +371,27 @@ class AndroidBackend:
             child_environment.update(TMPDIR=str(temporary), ANDROID_TMP=str(temporary))
             if cancelled.is_set():
                 raise LeaseError("Android resource start cancelled before AVD creation")
-            if create_avd:
-                avd_arguments = [
-                    options.avdmanager, "create", "avd", "-n", avd_name,
-                    "-k", options.system_image, "-p", avd_path,
-                ]
-                if options.device_profile is not None:
-                    avd_arguments.extend(("--device", options.device_profile))
-                created = run_command(
-                    avd_arguments,
-                    env=environment,
-                    timeout=60,
-                    log_path=avdmanager_log,
-                    input_data=b"no\n",
-                    cancelled=cancelled,
+            avd_arguments = [
+                options.avdmanager, "create", "avd", "-n", avd_name,
+                "-k", options.system_image, "-p", avd_path,
+            ]
+            if options.device_profile is not None:
+                avd_arguments.extend(("--device", options.device_profile))
+            created = run_command(
+                avd_arguments,
+                env=environment,
+                timeout=60,
+                log_path=avdmanager_log,
+                input_data=b"no\n",
+                cancelled=cancelled,
+            )
+            if created.returncode:
+                raise _command_error("avdmanager create", created)
+            if not (avd_path / "config.ini").is_file():
+                raise LeaseError(
+                    "avdmanager reported success without creating the fresh AVD: "
+                    f"{avd_path}"
                 )
-                if created.returncode:
-                    raise _command_error("avdmanager create", created)
-                if persistent_state is not None:
-                    persistent_state.verify_avd()
-                elif not (avd_path / "config.ini").is_file():
-                    raise LeaseError(
-                        "avdmanager reported success without creating the fresh AVD: "
-                        f"{avd_path}"
-                    )
             if cancelled.is_set():
                 raise LeaseError("Android resource start cancelled after AVD creation")
 
@@ -627,13 +414,9 @@ class AndroidBackend:
                 [
                     options.emulator,
                     "-avd", avd_name,
-                    *(
-                        ("-port", str(options.console_port)) if owned_adb is not None
-                        else ("-ports", f"{options.console_port},{options.adb_port}")
-                    ),
-                    *(("-adb-path", options.adb) if owned_adb is not None else ()),
+                    "-port", str(options.console_port), "-adb-path", options.adb,
                     "-memory", str(options.memory_mb),
-                    "-no-window",
+                    *(("-no-window",) if headless else ()),
                     "-no-snapshot",
                     "-no-boot-anim",
                     "-no-metrics",
@@ -644,12 +427,8 @@ class AndroidBackend:
                 log_path=emulator_log,
             )
             self._wait_ready(options, child, environment, adb_log, cancelled, netsimd, deadline)
-            if persistent_state is not None and not persistent_state.complete:
-                persistent_state.mark_complete()
-            if maintenance is not None:
-                maintenance.publish_complete()
             return AndroidResource(
-                self, options, generation, runtime_home, marker, persistent_state, environment,
+                self, options, generation, private_home, marker, environment,
                 avd_name, child, emulator_log, adb_log, netsimd,
             )
         except BaseException as failure:
@@ -665,7 +444,7 @@ class AndroidBackend:
                 self._stop_children(child, netsimd)
                 if child is not None or netsimd is not None:
                     self._wait_ports_free(options)
-                _remove_private_home(generation, runtime_home, marker)
+                _remove_private_home(generation, private_home, marker)
             except QuarantineError as cleanup_error:
                 raise cleanup_error from failure
             except BaseException as cleanup_error:
@@ -791,8 +570,7 @@ class AndroidBackend:
                             [
                                 options.adb, "-s", serial, "shell", "sh", "-c",
                                 shlex.quote(_READINESS_SCRIPT), "resource-lease-ready",
-                                "/sdcard", "1" if options.state_mode == "clean" else "0",
-                                probe_token,
+                                "/sdcard", probe_token,
                             ],
                             env=environment,
                             timeout=min(COMMAND_TIMEOUT, remaining),
@@ -862,7 +640,7 @@ class AndroidBackend:
             time.sleep(PORT_POLL_INTERVAL)
 
 
-class AndroidResource(Resource):
+class AndroidResource:
     """A ready AVD with owned emulator and transport direct-child handles."""
 
     def __init__(
@@ -871,8 +649,7 @@ class AndroidResource(Resource):
         options: _Options,
         generation: Path,
         private_home: Path,
-        marker: str | None,
-        persistent_state: PersistentAndroidState | None,
+        marker: str,
         environment: Mapping[str, str],
         avd_name: str,
         child: ManagedProcess,
@@ -885,7 +662,6 @@ class AndroidResource(Resource):
         self._generation = generation
         self._private_home = private_home
         self._marker = marker
-        self._persistent_state = persistent_state
         self._environment = dict(environment)
         self._avd_name = avd_name
         self._child = child
@@ -924,9 +700,5 @@ class AndroidResource(Resource):
             return
         self._backend._stop_children(self._child, self._netsimd)
         self._backend._wait_ports_free(self._options)
-        if self._persistent_state is not None:
-            self._persistent_state.verify_avd()
-        if self._marker is None:
-            raise QuarantineError("disposable Android generation has no ownership marker")
         _remove_private_home(self._generation, self._private_home, self._marker)
         self._stopped = True

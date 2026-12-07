@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import errno
 import hashlib
 import json
@@ -19,14 +19,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from resourcelease.admission import Admission
 from resourcelease.android_cli import _acquire, _read_receipt, main
 from resourcelease.android_lease_store import AndroidLeases, Receipt
 from resourcelease.backends import android_adb
 from resourcelease.backends.android_images import installed_image
-from resourcelease.cli import read_json, write_private_receipt
+from resourcelease.private_io import read_json, write_private_receipt
 from resourcelease.model import LeaseError
-from resourcelease.service import Guard
+from resourcelease.guard import Guard
 from test_resource_lease_android import make_fake_android_sdk
 
 
@@ -44,7 +43,7 @@ class AndroidReceiptPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             path = root / "lease.json"
-            args = SimpleNamespace(lease=path, image=PACKAGE, device=None, wait=0)
+            args = SimpleNamespace(lease=path, image=PACKAGE, device=None, wait=0, headless=False)
             blocked = Event()
             proceed = Event()
             coordinator = current_thread()
@@ -61,7 +60,7 @@ class AndroidReceiptPublicationTests(unittest.TestCase):
                 return fdopen(*args, **kwargs)
 
             with (
-                patch("resourcelease.cli.os.fdopen", side_effect=pause_writer),
+                patch("resourcelease.private_io.os.fdopen", side_effect=pause_writer),
                 patch("resourcelease.android_cli.installed_image", return_value=SimpleNamespace(package=PACKAGE)),
                 patch("resourcelease.android_cli.asdict", return_value={}),
                 patch("resourcelease.android_cli._cancelled", side_effect=lambda: nullcontext(Event())),
@@ -89,8 +88,8 @@ import os
 from pathlib import Path
 import sys
 from unittest.mock import patch
-from resourcelease.cli import write_private_receipt
-with patch("resourcelease.cli.os.fdopen", side_effect=lambda *args: os._exit(42)):
+from resourcelease.private_io import write_private_receipt
+with patch("resourcelease.private_io.os.fdopen", side_effect=lambda *args: os._exit(42)):
     write_private_receipt(Path(sys.argv[1]), {})
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -212,6 +211,72 @@ class SeparateAndroidLeaseTests(unittest.TestCase):
 
     def inspect(self, receipt):
         return json.loads(self.success("inspect", "--lease", str(receipt)))
+
+    def test_cancel_drains_hanging_avd_creation(self):
+        self.sdk.configure(avdmanager="create-hang")
+        receipt = self.home / "booting.json"
+        self.addCleanup(self.release_if_present, receipt)
+        process = self.spawn("acquire", "--image", PACKAGE, "--lease", str(receipt), "--wait", "15")
+        started = self.sdk.root / "avdmanager-started"
+        self.await_condition(started.exists, "AVD creation did not start")
+        stopped = json.loads(self.success("cancel", "--lease", str(receipt), "--wait", "12"))
+        process.communicate(timeout=12)
+        self.assertEqual(stopped["state"], "cancelled")
+        self.assertFalse(stopped["cleanup_pending"])
+        self.assertEqual(list((self.root / "generations").iterdir()), [])
+        self.assertEqual(self.sdk.calls("emulator"), [])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(started.read_text()), 0)
+
+    def test_legacy_port_marker_blocks_clean_launch_without_mutation(self):
+        port = 5586
+        guards = self.root.parent / "guards"
+        guards.mkdir(mode=0o700)
+        marker = guards / (hashlib.sha256(f"tcp-port:{port}".encode()).hexdigest() + ".lock")
+        marker.touch(mode=0o600)
+        original = b'{"lease":"old-operation","pool":"old-pool","schema":1}\n'
+        marker.write_bytes(original)
+        receipt = self.home / "new.json"
+        self.addCleanup(self.release_if_present, receipt)
+        lease = self.acquire(receipt)
+        self.assertNotEqual(lease["endpoint"]["adb_serial"], f"emulator-{port}")
+        self.assertEqual(marker.read_bytes(), original)
+        self.success("release", "--lease", str(receipt))
+        self.assertEqual(marker.read_bytes(), original)
+
+    def test_visible_and_headless_launches_use_the_same_lease_lifecycle(self):
+        for index, mode in enumerate(((), ("--headless",))):
+            with self.subTest(mode=mode):
+                receipt = self.home / f"mode-{index}.json"
+                self.addCleanup(self.release_if_present, receipt)
+                acquire = ("acquire", "--image", PACKAGE, "--lease", str(receipt), "--wait", "12")
+                result = json.loads(self.success(*acquire, *mode))
+                self.assertEqual(result["state"], "active")
+                endpoint = result["endpoint"]
+                port = int(endpoint["adb_serial"].removeprefix("emulator-"))
+                avd = self.sdk.calls("avdmanager")[index]["args"]
+                emulator = self.sdk.calls("emulator")[index]["args"]
+                self.assertEqual(emulator, [
+                    "-avd", avd[avd.index("-n") + 1], "-port", str(port),
+                    "-adb-path", str(self.sdk.sdk_root / "platform-tools/adb"), "-memory", "2048",
+                    *(["-no-window"] if mode else []), "-no-snapshot", "-no-boot-anim", "-no-metrics",
+                    "-crash-report-mode", "disabled", "-packet-streamer-endpoint", f"127.0.0.1:{port + 10000}",
+                ])
+                retried = json.loads(self.success(*acquire, *mode))
+                self.assertEqual((retried["id"], retried["endpoint"]), (result["id"], endpoint))
+                other_mode = () if mode else ("--headless",)
+                mismatch = self.command(*acquire, *other_mode)
+                self.assertNotEqual(mismatch.returncode, 0)
+                self.assertIn("different launch mode", mismatch.stderr)
+                self.assertEqual(len(self.sdk.calls("emulator")), index + 1)
+                serial = self.success(
+                    "exec", "--lease", str(receipt), "--", sys.executable,
+                    "-c", "import os; print(os.environ['ANDROID_SERIAL'])",
+                )
+                self.assertEqual(serial.strip(), endpoint["adb_serial"])
+                released = json.loads(self.success("release", "--lease", str(receipt), "--wait", "12"))
+                self.assertEqual(released["state"], "released")
+                self.assertFalse(released["cleanup_pending"])
 
     def adb_guard(self, status):
         port = status["endpoint"]["adb_server_socket"].rsplit(":", 1)[1]
@@ -448,13 +513,30 @@ class SeparateAndroidLeaseTests(unittest.TestCase):
         self.assertEqual(self.sdk.calls(), [])
 
     def test_old_authority_upgrade_is_empty_only_and_fences_stale_clients(self):
-        old = self.home / "admission.sqlite3"
-        v1 = Admission.initialize(self.home)
-        waiting = v1.enqueue()
-        with self.assertRaisesRegex(LeaseError, "not empty"):
-            AndroidLeases(self.home).configure()
-        v1.cancel_waiting(waiting)
-        AndroidLeases(self.home).configure()
-        with self.assertRaises(sqlite3.OperationalError):
-            v1.enqueue()
-        self.assertTrue(old.exists())
+        store = AndroidLeases(self.home)
+        store.path.touch(mode=0o600)
+        with closing(sqlite3.connect(store.path)) as v1:
+            v1.executescript("""
+                CREATE TABLE requests (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT NOT NULL UNIQUE,
+                    state TEXT NOT NULL CHECK (state IN ('waiting', 'admitted', 'quarantined')),
+                    touched REAL NOT NULL
+                );
+                CREATE INDEX request_state_sequence ON requests(state, sequence);
+                PRAGMA user_version=1;
+                INSERT INTO requests (id, state, touched) VALUES ('original', 'waiting', 1);
+            """)
+            original = store.path.read_bytes()
+            with self.assertRaisesRegex(LeaseError, "not empty"):
+                store.configure()
+            self.assertEqual(store.path.read_bytes(), original)
+            v1.execute("DELETE FROM requests WHERE id='original'")
+            v1.commit()
+            store.configure()
+            self.assertEqual(v1.execute("PRAGMA user_version").fetchone(), (2,))
+            # An already-open v1 writer did not check user_version again at enqueue.
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: requests"):
+                v1.execute("INSERT INTO requests (id, state, touched) VALUES ('stale', 'waiting', 2)")
+            v1.rollback()
+            self.assertEqual(v1.execute("SELECT count(*) FROM android_leases").fetchone(), (0,))

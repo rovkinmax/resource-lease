@@ -2,14 +2,9 @@
 
 A small CLI for jobs that need exclusive access to an Android emulator.
 
-Each job asks for an emulator and gets a lease. If all matching emulators are
-busy, the job waits in a queue. When a job finishes—or stops renewing its
-lease—the service stops that emulator. By default the next job gets a fresh
-AVD; an explicitly configured persistent mode reuses a private managed AVD.
-
-Set how many emulators may run at once; jobs wait their turn.
-The tool runs locally and has no third-party Python runtime dependencies.
-You bring the command to run on the leased device.
+Acquire a fresh emulator, run commands on its private ADB connection, and
+release it when done. Up to three leases can be active; later requests wait
+in order. The tool runs locally without third-party Python dependencies.
 
 ## What you need
 
@@ -17,11 +12,10 @@ You bring the command to run on the leased device.
 - An Android SDK with `avdmanager`, `emulator`, `adb`, and a system image already
   installed. The tool does not download SDK components.
 - A JDK compatible with your SDK command-line tools.
-- Hardware acceleration and enough memory to run your configured emulators.
+- Hardware acceleration and enough memory to run the leased emulators.
 
-The real-device lifecycle has been checked on Apple Silicon with Android API 34.
-The [verification notes](docs/testing.md) distinguish that check from the
-fake-SDK tests run in CI.
+CI uses a fake SDK. See [verification notes](docs/testing.md) for the distinction
+between those tests and an opt-in desktop check.
 
 ## Install from a checkout
 
@@ -64,6 +58,11 @@ resource-lease android exec --lease "$lease" -- adb shell getprop ro.product.cpu
 resource-lease android release --lease "$lease"
 ```
 
+The emulator opens a window by default. An operator can sign in directly
+in that window while the caller keeps renewing the same lease. Pass
+`--headless` on `acquire` for unattended automation; use the same mode
+when retrying with the same receipt.
+
 Both commands use the same emulator and private ADB server. Exiting
 `exec` does not close the lease. If work takes longer, have the caller
 run `resource-lease android renew --lease "$lease"` at least every 40
@@ -73,112 +72,15 @@ lease expires and starts cleanup. Do not detach work from `exec`.
 The fourth request waits when three places are in use, including boot
 and teardown. Press Ctrl+C to cancel a waiting acquisition. `inspect`
 reads status without renewing; use `--device` on `acquire` for an SDK
-hardware profile when needed. Manual Android Studio devices and the
-older `--root` interface are outside this limit. Do not delete host state
-to recover from uncertain cleanup.
+hardware profile when needed. Manual Android Studio devices are outside
+this limit. Do not delete host state to recover from uncertain cleanup.
 [Clean lease reference](docs/reference.md#clean-android-launch).
 
-## Existing pool interface
+## Recovery
 
-Copy [examples/android.json](examples/android.json) to a file outside this
-checkout. Set `sdk_root` and `java_home` to absolute paths, and choose an installed
-`system_image`. The example uses an ARM64 image; use an image that matches your
-host. Reserve an unused console port and its following port for ADB. The
-example selects `state_mode: "clean"`, which is also the default.
-
-A *slot* is capacity for one emulator, not an existing device. The example has
-one slot. Add slots with distinct port pairs to allow more jobs at once.
-
-```sh
-export RESOURCE_POOL="$HOME/.local/state/resource-lease/android"
-
-resource-lease --root "$RESOURCE_POOL" init --config /absolute/path/to/android.json
-resource-lease --root "$RESOURCE_POOL" start
-```
-
-`start` runs a background service. It starts an emulator only when a job needs
-one. `init` is a one-time operation and will not overwrite an existing pool.
-
-To retain AVD data between leases, use
-[examples/android-persistent.json](examples/android-persistent.json) and set a
-private `state_directory`. Its parent must already exist and be owned by you.
-The tool creates only an absent state directory, and reuses an existing one
-only when its complete ownership manifest and Android profile match. Unknown,
-partial, or incompatible state is preserved and rejected; persistent data is
-outside request generations and diagnostic pruning.
-
-## Use an emulator
-
-Give each new job a new lease file. Keep that file private: it contains the
-credential needed to renew or release the lease.
-
-```sh
-export LEASE="$HOME/.local/state/resource-lease/job-42.lease.json"
-
-resource-lease --root "$RESOURCE_POOL" acquire \
-  --owner job-42 \
-  --capability android-api-34 \
-  --lease "$LEASE"
-```
-
-The command waits until the emulator is ready, then prints JSON. Use the
-`endpoint.adb_serial` from that response for device commands:
-
-```sh
-# Replace <adb_serial> with endpoint.adb_serial from the acquire response.
-adb -s "<adb_serial>" shell getprop ro.build.version.sdk
-```
-
-`--owner` is your label for the job. `--capability` selects a matching slot.
-Neither requires a particular CI system or task tracker.
-
-### Keep the lease alive
-
-**After `acquire` returns, your job must renew the lease.** With the default
-120-second lease, renew at least every 40 seconds:
-
-```sh
-resource-lease --root "$RESOURCE_POOL" renew --owner job-42 --lease "$LEASE"
-```
-
-For unattended work, your job runner needs to repeat this command and stop using
-the emulator if renewal fails. A shorter configured lease needs a shorter
-renewal interval. There is no automatic renewal after acquisition returns.
-
-Finish all device work before releasing:
-
-```sh
-resource-lease --root "$RESOURCE_POOL" release --owner job-42 --lease "$LEASE"
-```
-
-Release waits for teardown. If the job disappears, the service notices that
-renewal has stopped and cleans up after the lease expires. The next job receives
-a fresh AVD in clean mode, or the same managed AVD in persistent mode.
-
-### Check or stop the pool
-
-```sh
-resource-lease --root "$RESOURCE_POOL" status
-resource-lease --root "$RESOURCE_POOL" inspect --owner job-42 --lease "$LEASE"
-
-# Administrative operation: ends all leases in this pool.
-resource-lease --root "$RESOURCE_POOL" shutdown
-```
-
-See the [command reference](docs/reference.md) for cancellation, retries, wait
-timeouts, and the JSON fields.
-
-## Know the limits
-
-- **Jobs must respect lease loss.** The tool controls its own emulator processes,
-  not arbitrary programs using ADB. It is not a security boundary between jobs.
-- **A service crash needs attention.** If the service loses track of an emulator,
-  it blocks reuse of the affected ports. It does not guess which old process to
-  kill. See [recovery](docs/reference.md#failure-and-recovery-boundary).
-- **Do not share its ports with another emulator manager.** Pools on the same
-  machine must use the same shared lock directory.
-- **Android is the only included backend.** The queue and lease code are
-  resource-independent, but another kind of resource needs its own adapter.
+If cleanup cannot be verified, the tool fences the lease and preserves its
+physical interlocks. Do not delete state or kill a process by a recorded PID.
+See the [recovery boundary](docs/reference.md#failure-and-recovery-boundary).
 
 ## Development
 

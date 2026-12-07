@@ -1,4 +1,4 @@
-"""The pool-free Android front door; legacy command parsing is separate."""
+"""Command-line lifecycle for disposable Android emulator leases."""
 from __future__ import annotations
 
 import argparse
@@ -22,9 +22,8 @@ from .android_lease_store import AndroidLeases, Receipt, TERMINAL
 from .backends.android import DEVICE_PROFILE
 from .backends.android_adb import OwnedAdb
 from .backends.android_images import installed_image, list_images
-from .cli import read_json, write_private_receipt
 from .model import LeaseError, QuarantineError
-from .store import private_directory
+from .private_io import private_directory, read_json, write_private_receipt
 
 
 _COMMAND_PROOF_ENV = "RESOURCE_LEASE_ANDROID_COMMAND"
@@ -44,6 +43,7 @@ def _parser() -> argparse.ArgumentParser:
     acquire = commands.add_parser("acquire", help="queue or reconcile one disposable lease")
     acquire.add_argument("--image", required=True, help="exact package ID from android list")
     acquire.add_argument("--device", help="SDK hardware profile ID when the image needs one")
+    acquire.add_argument("--headless", action="store_true", help="launch without a visible emulator window")
     acquire.add_argument("--wait", type=_wait_seconds, default=300)
     execute = commands.add_parser("exec", help="run a command without closing the lease")
     for action, subparser in (
@@ -139,13 +139,15 @@ def _acquire(args, root: Path, guards: Path, sdk: Path, java: Path, db: AndroidL
         receipt = _read_receipt(args.lease)
     except FileNotFoundError:
         image = installed_image(sdk, args.image)
-        receipt = Receipt.create(image.package, args.device)
+        receipt = Receipt.create(image.package, args.device, headless=args.headless)
         try:
             write_private_receipt(args.lease, receipt.document())
         except FileExistsError:
             receipt = _read_receipt(args.lease)
     if (receipt.image, receipt.device) != (args.image, args.device):
         raise LeaseError("existing Android lease receipt uses a different image or device")
+    if receipt.headless != args.headless:
+        raise LeaseError("existing Android lease receipt uses a different launch mode")
     if db.lookup(receipt) is None:
         db.register(receipt, asdict(installed_image(sdk, receipt.image)))
     deadline = time.monotonic() + args.wait
@@ -173,7 +175,7 @@ def _acquire(args, root: Path, guards: Path, sdk: Path, java: Path, db: AndroidL
                 if worker is not None and worker.poll() not in (None, 0):
                     raise LeaseError("could not start Android lease owner")
                 if worker is None or worker.poll() == 0:
-                    worker = launch(root, guards, sdk, java, receipt.id)
+                    worker = launch(root, guards, sdk, java, receipt.id, headless=receipt.headless)
             elif view["state"] == "waiting" and not said_waiting:
                 print("Waiting for an Android lease…", file=sys.stderr, flush=True)
                 said_waiting = True

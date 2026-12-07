@@ -2,13 +2,10 @@
 """Exercise installed entry points and a zipapp, away from the checkout."""
 import argparse
 import json
-import os
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -16,82 +13,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 from test_resource_lease_android import make_fake_android_sdk  # noqa: E402
 
 
-def check(command, directory, *, persistent=False):
-    fixture = make_fake_android_sdk(directory / "sdk")
-    port = None
-    for candidate in range(5600, 5682, 2):
-        with socket.socket() as first, socket.socket() as second:
-            try:
-                first.bind(("127.0.0.1", candidate))
-                second.bind(("127.0.0.1", candidate + 1))
-                port = candidate
-                break
-            except OSError:
-                continue
-    if port is None:
-        raise RuntimeError("no free fake-SDK port pair")
-    config = directory / "config.json"
-    options = fixture.options(port)
-    if persistent:
-        options.update(state_mode="persistent", state_directory=str(directory / "state"))
-    config.write_text(json.dumps({
-        "schema": 1,
-        "slots": [{"id": "test", "backend": "android", "capabilities": ["test"],
-                   "options": options}],
-    }))
-    pool = directory / "pool"
-    receipt = directory / "job.lease.json"
-    environment = {key: value for key, value in os.environ.items()
-                   if key != "PYTHONPATH" and not key.startswith("KENT")}
-    environment["RESOURCE_LEASE_HOME"] = str(directory / "guards")
-
-    def call(*arguments):
-        result = subprocess.run(
-            [*command, "--root", str(pool), *map(str, arguments)],
-            cwd=directory, env=environment, capture_output=True, text=True, timeout=45,
-        )
-        if result.returncode:
-            raise RuntimeError(f"{arguments[0]} failed: {result.stderr[-4096:]}")
-        return json.loads(result.stdout)
-
-    call("init", "--config", config)
-    try:
-        assert call("start")["service"]["available"]
-        active = call("acquire", "--owner", "test", "--capability", "test",
-                      "--lease", receipt, "--wait", "20")
-        assert active["state"] == "active"
-        if persistent:
-            inspected = call(
-                "state", "inspect", "--owner", "test", "--lease", receipt,
-                "--expect-generation", active["generation"],
-                "--operation", directory / "inspect.operation.json", "--wait", "20",
-            )
-            reset = call(
-                "reset", "--owner", "test", "--lease", receipt,
-                "--expect-generation", active["generation"],
-                "--expect-state-revision", inspected["result"]["revision"],
-                "--operation", directory / "reset.operation.json", "--wait", "20",
-            )
-            assert reset["state"] == "completed"
-            replacement = call("inspect", "--owner", "test", "--lease", receipt)
-            assert replacement["id"] == active["id"]
-            assert replacement["state"] == "active" and replacement["endpoint"]
-            assert replacement["generation"] > active["generation"]
-        assert call("renew", "--owner", "test", "--lease", receipt)["state"] == "active"
-        released = call("release", "--owner", "test", "--lease", receipt, "--wait", "20")
-        assert released["state"] == "completed" and not released["cleanup_pending"]
-    finally:
-        state = call("shutdown", "--wait", "20")
-        assert state["service"]["state"] == "stopped"
-        assert state["slots"][0]["state"] == "idle"
-        # Status is durable before the service releases its final OS lock.
-        time.sleep(0.3)
-    print(f"Passed ({'persistent reset' if persistent else 'clean'}): {' '.join(command)}")
-
-
 def check_android_lease(python, directory, *, archive=None):
     fixture = make_fake_android_sdk(directory / "sdk")
-    package = fixture.options(5600)["system_image"]
+    package = fixture.system_image
     declaration = fixture.sdk_root.joinpath(*package.split(";"), "package.xml")
     declaration.write_text(
         f'<repository><localPackage path="{package}"><revision><major>1</major>'
@@ -119,7 +43,7 @@ def check_android_lease(python, directory, *, archive=None):
     assert call("list").splitlines() == [package]
     try:
         option = ["--lease", receipt]
-        lease = json.loads(call("acquire", "--image", package, *option, "--wait", "20"))
+        lease = json.loads(call("acquire", "--image", package, "--headless", *option, "--wait", "20"))
         assert lease["state"] == "active"
         for key, field in (("ANDROID_SERIAL", "adb_serial"),
                            ("ADB_SERVER_SOCKET", "adb_server_socket")):
@@ -152,10 +76,19 @@ def main():
         for index, command in enumerate(commands):
             directory = Path(temporary) / str(index)
             directory.mkdir()
-            check(command, directory)
-            persistent = Path(temporary) / f"{index}-persistent"
-            persistent.mkdir()
-            check(command, persistent, persistent=True)
+            result = subprocess.run([*command, "android", "--help"], cwd=directory,
+                                    capture_output=True, text=True, check=True)
+            assert "disposable lease" in result.stdout
+            pool = directory / "old-pool"
+            pool.mkdir()
+            sentinel = pool / "state.sqlite3"
+            sentinel.write_bytes(b"old state")
+            for action in ("init", "status", "serve", "acquire", "reset", "state", "operation", "shutdown"):
+                rejected = subprocess.run([*command, "--root", str(pool), action], cwd=directory,
+                                          capture_output=True, text=True, timeout=10)
+                assert rejected.returncode == 2, rejected
+                assert list(pool.iterdir()) == [sentinel]
+                assert sentinel.read_bytes() == b"old state"
         for index, archive in enumerate((None, args.zipapp.resolve())):
             directory = Path(temporary) / f"android-{index}"
             directory.mkdir()

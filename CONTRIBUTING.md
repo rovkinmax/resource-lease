@@ -1,7 +1,7 @@
 # Contributing
 
-Start with a focused issue or pull request. For a new backend, storage-format
-change, or recovery mechanism, discuss the behavior before implementing it.
+Start with a focused issue or pull request. For a storage-format change or
+recovery mechanism, discuss the behavior before implementing it.
 The project intentionally does not manage build jobs.
 
 ## Local setup
@@ -30,6 +30,6 @@ Linux and macOS, builds distributions, and exercises an installed wheel and a
 zipapp outside the checkout. CI does not publish packages or start real Android
 emulators. The stable summary check is named **CI**.
 
-Do not include lease receipts, SDK data, local pool state, or private logs in
+Do not include lease receipts, SDK data, local lease state, or private logs in
 commits. [AGENTS.md](AGENTS.md) documents the lifecycle invariants for both human
 contributors and coding agents.

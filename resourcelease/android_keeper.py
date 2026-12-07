@@ -16,7 +16,7 @@ from .android_lease_store import AndroidLeases
 from .backends.android_clean import clean_android
 from .backends.android_images import installed_image
 from .model import LeaseError, QuarantineError
-from .store import canonical, private_directory, private_file
+from .private_io import canonical, private_directory, private_file
 
 
 POLL = 0.2
@@ -25,16 +25,16 @@ _BOOTSTRAP = (
     "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
     "from resourcelease.android_keeper import serve; "
     "raise SystemExit(serve(Path(sys.argv[2]),Path(sys.argv[3]),"
-    "Path(sys.argv[4]),Path(sys.argv[5]),sys.argv[6]))"
+    "Path(sys.argv[4]),Path(sys.argv[5]),sys.argv[6],headless=sys.argv[7]=='headless'))"
 )
 
 
-def launch(root: Path, guards: Path, sdk: Path, java: Path, request: str):
+def launch(root: Path, guards: Path, sdk: Path, java: Path, request: str, *, headless: bool):
     # This also works when __file__ is a member of the installed zipapp.
     source = Path(__file__).absolute().parents[1]
     return subprocess.Popen(
         [sys.executable, "-I", "-B", "-c", _BOOTSTRAP, str(source),
-         str(root), str(guards), str(sdk), str(java), request],
+         str(root), str(guards), str(sdk), str(java), request, "headless" if headless else "visible"],
         cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
@@ -79,7 +79,7 @@ def _drain(store: AndroidLeases, request: str) -> None:
         time.sleep(POLL)
 
 
-def serve(root: Path, guards: Path, sdk: Path, java: Path, request: str) -> int:
+def serve(root: Path, guards: Path, sdk: Path, java: Path, request: str, *, headless: bool) -> int:
     from .android_cli import _cancelled
 
     store = AndroidLeases(root)
@@ -109,7 +109,7 @@ def serve(root: Path, guards: Path, sdk: Path, java: Path, request: str) -> int:
                 with clean_android(
                     sdk_root=sdk, java_home=java, guards=private_directory(guards),
                     image=image, device=row["device"], generation=generation, request=request,
-                    cancelled=cancelled,
+                    cancelled=cancelled, headless=headless,
                 ) as (resource, adb):
                     try:
                         if not cancelled.is_set() and store.publish(request, {

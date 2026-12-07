@@ -12,7 +12,7 @@ from typing import Mapping
 
 from resourcelease.model import LeaseError, QuarantineError
 from resourcelease.process import CommandCancelled, ManagedProcess, launch_child, run_command
-from resourcelease.service import Busy, Guard
+from resourcelease.guard import Busy, Guard
 
 
 _OVERRIDES = (

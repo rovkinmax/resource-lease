@@ -14,11 +14,13 @@ import sqlite3
 import time
 import uuid
 
-from .admission import CAPACITY, MAX_WAITERS, WAIT_HEARTBEAT
 from .model import LeaseError
-from .store import canonical, private_file
+from .private_io import canonical, private_file
 
 
+CAPACITY = 3
+WAIT_HEARTBEAT = 15.0
+MAX_WAITERS = 1024
 LEASE_TTL = 120.0
 REGISTRATION_WINDOW = 300.0
 KEEPER_HEARTBEAT = 10.0
@@ -56,18 +58,24 @@ class Receipt:
     image: str
     device: str | None
     issued: float
+    headless: bool = True
 
     @classmethod
-    def create(cls, image: str, device: str | None) -> Receipt:
-        return cls(uuid.uuid4().hex, secrets.token_hex(32), image, device, time.time())
+    def create(cls, image: str, device: str | None, *, headless: bool = True) -> Receipt:
+        return cls(uuid.uuid4().hex, secrets.token_hex(32), image, device, time.time(), headless)
 
     def document(self) -> dict:
-        return {"schema": 1, **vars(self)}
+        document = {"schema": 1, **vars(self)}
+        # Preserve the original proof for existing headless receipts.
+        if self.headless:
+            del document["headless"]
+        return document
 
     @classmethod
     def parse(cls, value: object) -> Receipt:
         fields = {"schema", "id", "secret", "image", "device", "issued"}
-        if (not isinstance(value, dict) or set(value) != fields
+        if (not isinstance(value, dict) or set(value) - {"headless"} != fields
+            or ("headless" in value and value["headless"] is not False)
             or type(value["schema"]) is not int or value["schema"] != 1
             or not isinstance(value["id"], str) or len(value["id"]) != 32
             or not _HEX.fullmatch(value["id"])
@@ -79,7 +87,10 @@ class Receipt:
             or type(value["issued"]) not in (int, float)
             or not 0 < value["issued"] < 1e11):
             raise LeaseError("invalid Android lease receipt")
-        return cls(value["id"], value["secret"], value["image"], value["device"], value["issued"])
+        return cls(
+            value["id"], value["secret"], value["image"], value["device"], value["issued"],
+            headless=value.get("headless", True),
+        )
 
     @property
     def proof(self) -> str:

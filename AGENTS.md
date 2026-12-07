@@ -3,22 +3,20 @@
 ## Scope and layout
 
 This is a local resource lease CLI, not a build runner or a CI orchestrator.
-The only shipped resource backend is Android. Keep code and documentation in
-English. Do not claim support for a backend or platform that has not been tested.
+It leases disposable Android emulators. Keep code and documentation in English.
+Do not claim support for a platform that has not been tested.
 
-- `resourcelease/model.py`: configuration validation, shared types, backend protocol.
-- `resourcelease/store.py`: SQLite authority, requests, credentials, state transitions.
-- `resourcelease/service.py`: scheduling, physical guards, owned worker lifecycle.
+- `resourcelease/android_lease_store.py`: SQLite authority, requests, receipts, transitions.
+- `resourcelease/android_keeper.py`: owned emulator and command lifecycle.
+- `resourcelease/guard.py`: physical-port locks and crash interlocks.
+- `resourcelease/private_io.py`: private state files and atomic receipt publication.
 - `resourcelease/process.py`: direct-child supervision and bounded process output.
-- `resourcelease/backends/android.py`: installed SDK tools and disposable AVDs
-  by default, with explicit persistent state.
-- `resourcelease/cli.py`: commands and private receipt files.
-- `resourcelease/__main__.py`: executable assembly and installed entry point.
+- `resourcelease/backends/android.py`: installed SDK tools and disposable AVDs.
+- `resourcelease/android_cli.py`: command parsing and receipt lifecycle.
+- `resourcelease/__main__.py`: installed entry point.
 - `tests/`: deterministic tests, including a fake SDK that runs real child processes.
-- `scripts/`: packaging, distribution checks, and opt-in real Android smoke.
+- `scripts/`: packaging and distribution checks.
 
-The core must not import Android details. Add a backend only for an approved
-use case; do not add plugin discovery or a second scheduler speculatively.
 Runtime code uses the Python standard library. Discuss new runtime dependencies.
 
 ## Invariants to preserve
@@ -31,17 +29,15 @@ Runtime code uses the Python standard library. Discuss new runtime dependencies.
    waiting for its lock. Expiry and publication decisions must use fresh time.
 4. Fencing a lease does not prove cleanup. Keep `cleanup_pending` until teardown
    is verified. Never grant a successor while custody is uncertain.
-5. Retain physical guards through startup, use, and teardown. Pool names do not
-   create independent physical resources. Both emulator ports are reserved.
+5. Retain physical guards through startup, use, and teardown. Reserve emulator,
+   transport and private ADB ports in the shared guard namespace.
 6. Stop processes only through owned live child handles. Do not adopt numeric
    PIDs, run broad process kills, kill adb-server, or reset developer devices.
 7. Unknown cleanup means quarantine. Do not add force-clear, age-based unlock,
    PID adoption, or namespace-switching workarounds without an explicit design
    decision and failure-path tests.
 8. Delete only this invocation's disposable generation data after ownership and
-   teardown checks. Persistent Android state is separate and is never
-   automatically removed. A failed exclusive create must never delete existing
-   data.
+   teardown checks. A failed exclusive create must never delete existing data.
 9. Bound logs, captured output, stored requests and retained diagnostics.
    Preserve quarantine evidence; do not hide cleanup failures.
 
@@ -83,8 +79,8 @@ cleanup immediately after spawning or obtaining a resource. Use isolated
 temporary state and guard directories. Do not weaken a test or retry away an
 unexplained failure to make CI pass.
 
-Real Android testing is opt-in. Follow `docs/testing.md`, use a fresh dedicated
-pool and explicit unused ports, and do not download SDK components or touch
+Real Android testing is opt-in. Follow `docs/testing.md`, use a fresh lease,
+and do not download SDK components or touch
 existing devices implicitly. Report what was actually tested and any leftover
 resource or quarantine. Fake-SDK tests are not evidence of real device support.
 

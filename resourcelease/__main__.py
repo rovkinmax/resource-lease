@@ -1,20 +1,20 @@
-"""Executable assembly: core remains independent of platform backends."""
+"""Entry point for disposable Android emulator leases."""
+import argparse
 import sys
 
 from .android_cli import main as android_main
-from .backends.android import AndroidBackend
-from .backends.android_placement import AndroidPlacement
-from .cli import main
-from .namespace import default_guard_root
 
 
 def entrypoint():
-    if len(sys.argv) > 1 and sys.argv[1] == "android":
-        return android_main(sys.argv[2:])
-    guards = default_guard_root()
-    android = AndroidBackend(placement=AndroidPlacement(guards))
-    return main(backends={"android": android}, maintenance_backends={"android": android},
-                guard_root=guards)
+    args = sys.argv[1:]
+    if args[:1] == ["android"]:
+        return android_main(args[1:])
+    parser = argparse.ArgumentParser(
+        prog="resource-lease", description="Lease a fresh Android emulator.",
+    )
+    parser.add_argument("command", choices=("android",), help="Android emulator lease commands")
+    parser.parse_args(args)
+    return 2
 
 
 if __name__ == "__main__":

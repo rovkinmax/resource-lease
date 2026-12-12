@@ -37,6 +37,29 @@ import sys
 from resourcelease.android_cli import main
 raise SystemExit(main(sys.argv[2:], home=Path(sys.argv[1])))
 """
+_RACING_CLI = """
+import os
+from pathlib import Path
+import sys
+import time
+from unittest.mock import patch
+from resourcelease.android_cli import main
+
+home, own, other = map(Path, sys.argv[1:4])
+link = os.link
+
+def publish(staged, target):
+    own.touch()
+    deadline = time.monotonic() + 10
+    while not other.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("other creator did not reach receipt publication")
+        time.sleep(0.01)
+    return link(staged, target)
+
+with patch("resourcelease.private_io.os.link", side_effect=publish):
+    raise SystemExit(main(sys.argv[4:], home=home))
+"""
 
 
 class AndroidReceiptPublicationTests(unittest.TestCase):
@@ -245,6 +268,37 @@ class SeparateAndroidLeaseTests(unittest.TestCase):
     def inspect(self, receipt):
         return json.loads(self.success("inspect", "--lease", str(receipt)))
 
+    def test_simultaneous_create_only_commands_register_one_request(self):
+        path = self.home / "shared.json"
+        self.addCleanup(self.release_if_present, path)
+        ready = [self.home / name for name in ("first-ready", "second-ready")]
+        commands = []
+        for own, other in (ready, ready[::-1]):
+            command = subprocess.Popen(
+                [sys.executable, "-B", "-c", _RACING_CLI, str(self.home), str(own), str(other),
+                 "acquire", "--create-only", "--image", PACKAGE, "--lease", str(path), "--wait", "12"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.addCleanup(self.finish_process, command)
+            commands.append(command)
+        results = []
+        for command in commands:
+            out, err = command.communicate(timeout=25)
+            results.append((command.returncode, out, err))
+        winner, conflict = sorted(results)
+        self.assertEqual(winner[0], 0, results)
+        self.assertEqual(conflict[0], 3, results)
+        self.assertEqual(conflict[2], "")
+        self.assertEqual(json.loads(conflict[1]), {
+            "schema": "resource-lease-android-acquire-v1", "outcome": "receipt_exists",
+        })
+        receipt = _read_receipt(path)
+        self.assertEqual(receipt.id, json.loads(winner[1])["id"])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with AndroidLeases(self.root)._transaction() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT id FROM android_leases")], [(receipt.id,)])
+        self.assertEqual(len(self.sdk.calls("emulator")), 1)
+
     def test_expected_id_guards_operations_and_legacy_resume_stays_available(self):
         path = self.home / "atomic.json"
         self.addCleanup(self.release_if_present, path)
@@ -432,6 +486,15 @@ class SeparateAndroidLeaseTests(unittest.TestCase):
             self.acquire(owner)
         oldest, acquiring = self.start_waiter("fourth")
         cancelled, cancelling = self.start_waiter("fifth")
+        waiting, waiting_process = self.start_waiter("sixth")
+        self.assertEqual(len(self.sdk.calls("emulator")), 3)
+        expected = _read_receipt(waiting).id
+        stopped = json.loads(self.success("cancel", "--lease", str(waiting), "--expect-id", expected))
+        self.assertEqual((stopped["id"], stopped["state"], stopped["cleanup_pending"]), (expected, "cancelled", False))
+        out, err = waiting_process.communicate(timeout=8)
+        self.assertEqual(waiting_process.returncode, 1, err)
+        self.assertEqual(json.loads(out)["id"], expected)
+        self.assertEqual(json.loads(out)["state"], "cancelled")
         self.assertEqual(len(self.sdk.calls("emulator")), 3)
         cancelling.send_signal(signal.SIGINT)
         out, err = cancelling.communicate(timeout=8)

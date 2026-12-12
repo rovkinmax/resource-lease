@@ -29,12 +29,15 @@ def check_android_lease(python, directory, *, archive=None):
         "raise SystemExit(main(sys.argv[3:], home=Path(sys.argv[2])))"
     )
 
-    def call(*arguments):
-        result = subprocess.run(
+    def run(*arguments):
+        return subprocess.run(
             [str(python), "-I", "-B", "-c", bootstrap, str(archive or ""),
              str(directory), *map(str, arguments)],
             cwd=directory, capture_output=True, text=True, timeout=30,
         )
+
+    def call(*arguments):
+        result = run(*arguments)
         if result.returncode:
             raise RuntimeError(f"android {arguments[0]} failed: {result.stderr[-4096:]}")
         return result.stdout
@@ -43,14 +46,25 @@ def check_android_lease(python, directory, *, archive=None):
     assert call("list").splitlines() == [package]
     try:
         option = ["--lease", receipt]
-        lease = json.loads(call("acquire", "--image", package, "--headless", *option, "--wait", "20"))
+        acquire = ["acquire", "--image", package, "--headless", *option, "--wait", "20"]
+        lease = json.loads(call(*acquire, "--create-only"))
         assert lease["state"] == "active"
+        conflict = run(*acquire, "--create-only")
+        assert conflict.returncode == 3 and not conflict.stderr
+        assert json.loads(conflict.stdout) == {
+            "schema": "resource-lease-android-acquire-v1", "outcome": "receipt_exists",
+        }
+        assert json.loads(call(*acquire))["id"] == lease["id"]
+        foreign = "f" * 32 if lease["id"] != "f" * 32 else "e" * 32
+        assert run("release", *option, "--expect-id", foreign).returncode == 1
+        option.extend(("--expect-id", lease["id"]))
         for key, field in (("ANDROID_SERIAL", "adb_serial"),
                            ("ADB_SERVER_SOCKET", "adb_server_socket")):
             env = call("exec", *option, "--", python, "-c",
                        f"import os; print(os.environ[{key!r}])")
             assert env.strip() == lease["endpoint"][field]
         assert json.loads(call("inspect", *option))["id"] == lease["id"]
+        assert json.loads(call("release", *option, "--wait", "20"))["state"] == "released"
     finally:
         if receipt.exists():
             released = json.loads(call("release", "--lease", receipt, "--wait", "20"))

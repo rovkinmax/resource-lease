@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
 import sqlite3
 import subprocess
@@ -44,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     acquire.add_argument("--image", required=True, help="exact package ID from android list")
     acquire.add_argument("--device", help="SDK hardware profile ID when the image needs one")
     acquire.add_argument("--headless", action="store_true", help="launch without a visible emulator window")
+    acquire.add_argument("--create-only", action="store_true", help="require exclusive creation of a new receipt")
     acquire.add_argument("--wait", type=_wait_seconds, default=300)
     execute = commands.add_parser("exec", help="run a command without closing the lease")
     for action, subparser in (
@@ -54,6 +56,8 @@ def _parser() -> argparse.ArgumentParser:
         ("release", commands.add_parser("release", help="fence the lease and wait for teardown")),
     ):
         subparser.add_argument("--lease", required=True, type=Path, help="path to the private receipt")
+        if action != "acquire":
+            subparser.add_argument("--expect-id", type=_receipt_id, help="require this exact original receipt ID")
         if action == "inspect":
             subparser.add_argument("--owned-command", action="store_true",
                                    help="require the current android exec command binding")
@@ -71,6 +75,12 @@ def _wait_seconds(value: str) -> float:
     if not math.isfinite(result) or not 0 <= result <= 86400:
         raise argparse.ArgumentTypeError("wait must be a finite number of seconds in 0..86400")
     return result
+
+
+def _receipt_id(value: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise argparse.ArgumentTypeError("expected 32 lowercase hexadecimal digits")
+    return value
 
 
 def _configure(root: Path, sdk: Path, java_home: Path) -> None:
@@ -135,14 +145,21 @@ def _print(result: dict) -> None:
 def _acquire(args, root: Path, guards: Path, sdk: Path, java: Path, db: AndroidLeases) -> int:
     if args.device is not None and not DEVICE_PROFILE.fullmatch(args.device):
         raise LeaseError("expected an SDK hardware profile ID")
-    try:
-        receipt = _read_receipt(args.lease)
-    except FileNotFoundError:
+    receipt = None
+    if not args.create_only:
+        try:
+            receipt = _read_receipt(args.lease)
+        except FileNotFoundError:
+            pass
+    if receipt is None:
         image = installed_image(sdk, args.image)
         receipt = Receipt.create(image.package, args.device, headless=args.headless)
         try:
             write_private_receipt(args.lease, receipt.document())
         except FileExistsError:
+            if args.create_only:
+                _print({"schema": "resource-lease-android-acquire-v1", "outcome": "receipt_exists"})
+                return 3
             receipt = _read_receipt(args.lease)
     if (receipt.image, receipt.device) != (args.image, args.device):
         raise LeaseError("existing Android lease receipt uses a different image or device")
@@ -293,6 +310,8 @@ def main(argv: list[str], *, home: Path | None = None) -> int:
         if args.action == "acquire":
             return _acquire(args, root, base / "guards", sdk, Path(settings["java_home"]), db)
         receipt = _read_receipt(args.lease)
+        if args.expect_id is not None and receipt.id != args.expect_id:
+            raise LeaseError("Android receipt identity differs from --expect-id")
         if args.action == "exec":
             return _exec(args, root, sdk, db, receipt)
         if args.action in {"cancel", "release"}:

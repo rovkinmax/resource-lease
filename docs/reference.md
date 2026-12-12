@@ -26,6 +26,22 @@ promise for every image. Use these commands with a private receipt file:
 | `android cancel --lease FILE [--wait SECONDS]` | Cancels a waiting or booting request. For an active lease use `release`. |
 | `android release --lease FILE [--wait SECONDS]` | Fences the endpoint and waits for cleanup, up to 120 seconds by default. A pending or unverified cleanup returns nonzero. |
 
+Pass `--create-only` to `acquire` to require exclusive publication of a
+new receipt. If the destination is occupied at publication, the command
+leaves it untouched, exits with status `3`, and writes one JSON object to
+stdout with empty stderr:
+
+```json
+{"schema":"resource-lease-android-acquire-v1","outcome":"receipt_exists"}
+```
+
+On success the status describes the receipt created by this invocation.
+Use the returned `id` with `--expect-id ID` on `inspect`, `exec`, `renew`,
+`cancel`, or `release`. Each command checks that the private receipt names
+that original request before observing or acting on it. A mismatch gives
+an error; a caller that loses the first acquire reply must resolve ownership
+before using that receipt. This is cooperative ownership within one account.
+
 The JSON status contains `id`, `generation`, `image`, `state`, `endpoint`,
 `expires_in` and `cleanup_pending`. Only an active lease with a live
 supervisor has an endpoint; `endpoint.adb_serial` and

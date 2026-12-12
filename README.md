@@ -63,6 +63,12 @@ in that window while the caller keeps renewing the same lease. Pass
 `--headless` on `acquire` for unattended automation; use the same mode
 when retrying with the same receipt.
 
+For a caller that must own the first publication, pass `--create-only` on
+`acquire`. If the receipt path is already occupied, the command exits with
+status 3 and leaves the existing lease with its original owner. Keep the
+returned `id` and pass `--expect-id ID` to `inspect`, `exec`, `renew`,
+`cancel` or `release` so the command checks the original request.
+
 Both commands use the same emulator and private ADB server. Exiting
 `exec` does not close the lease. If work takes longer, have the caller
 run `resource-lease android renew --lease "$lease"` at least every 40

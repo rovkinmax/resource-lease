@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""Offline maintenance entry for the original OSM-195 Android quarantine."""
+
+import argparse
+from contextlib import ExitStack, closing, contextmanager
+import ctypes
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+PROVIDER_SHA256 = "3819085fa4821ce520b48efb648b8bbfca4f92814705a4e61f671e2a988af294"
+MANIFEST_SCHEMA = "resource-lease-android-gen24-recovery-v1"
+REQUEST_SCHEMA = "osm-195-mac-observer-request-v1"
+RESULT_SCHEMA = "osm-195-mac-observer-result-v1"
+PORTS = ("5592", "5593", "15592", "25592", "56624")
+PINS = ("receipt", "provider", "python", "observer", "host_config", "journal")
+LIMIT = 64 * 1024
+OBSERVER_LIMIT = 8 * 1024
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class RecoveryError(ValueError):
+    """Categorical error suitable for the operator result."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise RecoveryError(reason)
+
+
+def wire(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            + "\n").encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical_object(raw, fields, reason):
+    try:
+        value = json.loads(raw)
+        require(isinstance(value, dict) and value.keys() == fields and wire(value) == raw, reason)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise RecoveryError(reason) from error
+    return value
+
+
+def is_hex(value, length):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+def private_path(value):
+    require(isinstance(value, str), "path")
+    path = Path(value)
+    require(path.is_absolute() and str(path.resolve(strict=True)) == value, "path")
+    return path
+
+
+def inode(info):
+    return [info.st_dev, info.st_ino]
+
+
+def fd_matches(fd, path, expected):
+    require(inode(os.fstat(fd)) == expected == inode(path.lstat()), "file identity")
+
+
+def private_directory(path):
+    require(private_path(str(path)) == path, "directory path")
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700, "directory ownership")
+    return info
+
+
+def regular(info, *, private=True):
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and (not private or (
+                info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) in {0o400, 0o600, 0o700}
+            )))
+
+
+def read_private(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(regular(info), "private file")
+        fd_matches(stream.fileno(), path, inode(info))
+        data = stream.read(LIMIT + 1)
+    require(len(data) <= LIMIT, "private file length")
+    return data
+
+
+def pinned_file(pin, *, interpreter=False):
+    require(isinstance(pin, dict) and pin.keys() == {"path", "sha256"}
+            and is_hex(pin["sha256"], 64), "file pin")
+    path = private_path(pin["path"])
+    if interpreter:
+        require(path == Path(sys.executable).resolve(strict=True), "Python path")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            require(regular(os.fstat(stream.fileno()), private=False), "Python file")
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+    else:
+        checksum = digest(read_private(path))
+    require(checksum == pin["sha256"], "file digest")
+    return path
+
+
+def pinned_modules(archive):
+    require(not any(name == "resourcelease" or name.startswith("resourcelease.")
+                    for name in sys.modules), "provider already imported")
+    sys.path.insert(0, str(archive))
+    try:
+        cli = importlib.import_module("resourcelease.android_cli")
+        store = importlib.import_module("resourcelease.android_lease_store")
+        for name, module in tuple(sys.modules.items()):
+            if name == "resourcelease" or name.startswith("resourcelease."):
+                require(str(getattr(module, "__file__", "")).startswith(str(archive) + "/"),
+                        "provider module origin")
+    finally:
+        sys.path.remove(str(archive))
+    return cli, store
+
+
+def read_manifest(path, checksum, expect_id):
+    path = private_path(str(path))
+    raw = read_private(path)
+    require(is_hex(checksum, 64) and digest(raw) == checksum, "manifest digest")
+    value = canonical_object(raw, {
+        "schema", "boot_uuid", "authority_root", "guards_root", "archive_parent",
+        "request_id", "identities", "row_sha256", "protected_rows_sha256", *PINS,
+    }, "manifest")
+    require(value["schema"] == MANIFEST_SCHEMA and is_hex(expect_id, 32)
+            and value["request_id"] == expect_id
+            and is_hex(value["row_sha256"], 64) and is_hex(value["protected_rows_sha256"], 64),
+            "manifest bindings")
+    require(str(uuid.UUID(value["boot_uuid"])).upper() == value["boot_uuid"], "boot identity")
+    ids = value["identities"]
+    require(isinstance(ids, dict) and ids.keys() == {"db", "generation", "keeper", "guards"}
+            and isinstance(ids["guards"], dict) and ids["guards"].keys() == set(PORTS)
+            and all(isinstance(key, list) and len(key) == 2
+                    and all(type(number) is int and number > 0 for number in key)
+                    for key in (ids["db"], ids["generation"], ids["keeper"], *ids["guards"].values())),
+            "manifest inode bindings")
+    return value
+
+
+def marker_for(request_id):
+    return wire({"schema": 1, "pool": "android-clean-v1", "lease": request_id})
+
+
+def guard_path(guards, port):
+    return guards / (digest(f"tcp-port:{port}".encode()) + ".lock")
+
+
+def lock_file(stack, path, expected):
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    fd_matches(fd, path, expected)
+    info = os.fstat(fd)
+    require(regular(info) and stat.S_IMODE(info.st_mode) == 0o600, "lock ownership")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise RecoveryError("lock held") from error
+    fd_matches(fd, path, expected)
+    return fd
+
+
+@contextmanager
+def reserve_port(port):
+    with ExitStack() as stack:
+        descriptors = []
+        for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+            listener = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            if family == socket.AF_INET6:
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            listener.bind((address, port))
+            listener.listen(1)
+            descriptors.append(listener.fileno())
+        yield descriptors
+
+
+@contextmanager
+def reserve_ports():
+    with ExitStack() as stack:
+        yield {port: stack.enter_context(reserve_port(int(port))) for port in PORTS}
+
+
+def observer_reply(argv, request, descriptors):
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(request)
+        stdin.seek(0)
+        with subprocess.Popen(
+            argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, pass_fds=descriptors,
+        ) as process, selectors.DefaultSelector() as selector:
+            try:
+                deadline = time.monotonic() + 30
+                selector.register(process.stdout, selectors.EVENT_READ)
+                reply = bytearray()
+                while selector.select(max(0, deadline - time.monotonic())):
+                    require(time.monotonic() < deadline, "observer timeout")
+                    chunk = os.read(process.stdout.fileno(), OBSERVER_LIMIT + 1 - len(reply))
+                    if not chunk:
+                        require(process.wait(timeout=max(0.001, deadline - time.monotonic())) == 0,
+                                "observer refused")
+                        return bytes(reply)
+                    reply.extend(chunk)
+                    require(len(reply) <= OBSERVER_LIMIT, "observer output length")
+                raise RecoveryError("observer timeout")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def observe(spec, path, checksum, mode, files, ports):
+    request = wire({
+        "schema": REQUEST_SCHEMA, "boot_uuid": spec["boot_uuid"], "mode": mode,
+        "operator_pid": os.getpid(), "manifest_path": str(path), "manifest_sha256": checksum,
+        "files": {str(name): fd for name, fd in files.items()}, "ports": ports,
+    })
+    require(len(request) <= OBSERVER_LIMIT, "observer request length")
+    included = (*files.values(), *(fd for pair in ports.values() for fd in pair))
+    observer = pinned_file(spec["observer"])
+    raw = observer_reply(
+        [sys.executable, "-I", "-S", "-B", str(observer)], request, included,
+    )
+    result = canonical_object(raw, {
+        "schema", "status", "request_sha256", "boot_uuid", "operator_birth_us", "observed_utc",
+    }, "observer result")
+    try:
+        observed = datetime.fromisoformat(result["observed_utc"])
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+    except (TypeError, ValueError) as error:
+        raise RecoveryError("observer time") from error
+    require(result["schema"] == RESULT_SCHEMA and result["status"] == "verified"
+            and result["request_sha256"] == digest(request)
+            and result["boot_uuid"] == spec["boot_uuid"]
+            and type(result["operator_birth_us"]) is int and result["operator_birth_us"] > 0
+            and observed.utcoffset() == timezone.utc.utcoffset(None) and -1 <= age <= 30,
+            "observer binding")
+    return result
+
+
+def database_identity(path, expected):
+    info = path.lstat()
+    require(inode(info) == expected and regular(info) and stat.S_IMODE(info.st_mode) == 0o600,
+            "database identity")
+    require(not any(os.path.lexists(str(path) + suffix) for suffix in ("-journal", "-wal", "-shm")),
+            "database sidecar")
+
+
+def schema(db, module):
+    actual = set(map(tuple, db.execute(
+        "SELECT type, name, sql FROM sqlite_schema"
+        " WHERE type='trigger' OR name NOT GLOB 'sqlite_*'"
+    )))
+    require(db.execute("PRAGMA user_version").fetchone()[0] == 2
+            and db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            and actual == {
+                ("table", "android_leases", module._DDL.strip()),
+                ("index", "android_state_sequence",
+                 "CREATE INDEX android_state_sequence ON android_leases(state, sequence)"),
+            }, "database schema")
+
+
+def rows(db, store, receipt, spec, module, *, released=False):
+    schema(db, module)
+    protected = [dict(row) for row in db.execute(
+        "SELECT * FROM android_leases WHERE sequence IN (1, 2) ORDER BY sequence"
+    )]
+    require(len(protected) == 2 and all(row["state"] == "quarantined" for row in protected)
+            and digest(wire(protected)) == spec["protected_rows_sha256"], "protected rows")
+    try:
+        row = dict(store._require(db, receipt))
+    except module.LeaseError as error:
+        raise RecoveryError("receipt authentication") from error
+    require(row["sequence"] == 24 and row["endpoint"] is None and row["outcome"] == "released"
+            and row["command_uncertain"] == 0 and row["completed"] is not None, "generation row")
+    if released:
+        require(row["state"] == "released" and row["operation"] is None, "released row")
+    else:
+        require(row["state"] == "quarantined" and is_hex(row["operation"], 64)
+                and digest(wire(row)) == spec["row_sha256"], "quarantined row")
+    in_use = db.execute(
+        "SELECT sequence FROM android_leases WHERE state IN "
+        "('waiting','booting','active','releasing','quarantined') ORDER BY sequence"
+    )
+    expected = [1, 2] if released else [1, 2, 24]
+    require([item[0] for item in in_use] == expected, "provider queue or capacity")
+    return row, tuple(item["id"] for item in protected), len(expected)
+
+
+def inspect_rows(store, receipt, spec, module, *, released=False):
+    database_identity(store.path, spec["identities"]["db"])
+    with closing(sqlite3.connect(store.path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        return rows(db, store, receipt, spec, module, released=released)
+
+
+def commit_release(store, receipt, spec, module):
+    database_identity(store.path, spec["identities"]["db"])
+    with store._transaction() as db:
+        row, _, _ = rows(db, store, receipt, spec, module)
+        completion = time.time()
+        result = db.execute(
+            "UPDATE android_leases SET state='released', endpoint=NULL, operation=NULL,"
+            " command_uncertain=0, completed=?"
+            " WHERE id=? AND sequence=24 AND state='quarantined' AND operation=?",
+            (completion, receipt.id, row["operation"]),
+        )
+        require(result.rowcount == 1, "release compare and swap")
+    return {**row, "state": "released", "endpoint": None, "operation": None,
+            "command_uncertain": 0, "completed": completion}
+
+
+def protected_custody(generations, guards, protected_ids):
+    paths = []
+    for request in protected_ids:
+        path = generations / request
+        paths.append(inode(path.lstat()) if os.path.lexists(path) else None)
+    markers = {marker_for(request) for request in protected_ids}
+    guard_entries = []
+    with os.scandir(guards) as entries:
+        for count, entry in enumerate(entries):
+            require(count < 4096, "guard namespace size")
+            if re.fullmatch(r"[a-f0-9]{64}\.lock", entry.name):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(entry.path, flags), "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    require(regular(info), "private guard namespace")
+                    if stream.read(128) in markers:
+                        guard_entries.append([entry.name, inode(info), stat.S_IMODE(info.st_mode)])
+    return {"generations": paths, "guards": sorted(guard_entries)}
+
+
+def exclusive_move(before, after):
+    require(sys.platform == "darwin", "Darwin exclusive rename required")
+    with ExitStack() as stack:
+        source = os.open(before.parent, DIRECTORY_FLAGS)
+        stack.callback(os.close, source)
+        target = os.open(after.parent, DIRECTORY_FLAGS)
+        stack.callback(os.close, target)
+        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        rename.restype = ctypes.c_int
+        # Darwin RENAME_EXCL rejects any pre-existing destination atomically.
+        if rename(source, os.fsencode(before.name), target, os.fsencode(after.name), 0x4) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        os.fsync(source)
+        os.fsync(target)
+
+
+def clear_marker(fd):
+    os.ftruncate(fd, 0)
+    os.fsync(fd)
+
+
+def guard_contents(fds, marker, *, restoring=False):
+    choices = {marker, b""} if restoring else {marker}
+    require(all(os.pread(fd, len(marker) + 1, 0) in choices for fd in fds), "guard marker")
+
+
+def verify_generation(directory, other, files, spec, guards):
+    ids = spec["identities"]
+    require(not os.path.lexists(other), "generation destination")
+    fd_matches(files[0], directory, ids["generation"])
+    fd_matches(files[1], directory / ".keeper", ids["keeper"])
+    for port, fd in zip(PORTS, files[2:], strict=True):
+        fd_matches(fd, guard_path(guards, port), ids["guards"][port])
+    require(os.fstat(files[1]).st_size == 0 and not os.path.lexists(directory / "android-home"),
+            "generation layout")
+    private_directory(directory / "adb-home")
+    private_directory(directory / "adb-home/.android")
+
+
+def readback(root, store, receipt, spec, cli, module, expected):
+    row, _, in_use = inspect_rows(store, receipt, spec, module, released=True)
+    require(row == expected, "released row readback")
+    output = cli._result(root, store, receipt)
+    require(output["state"] == "released" and output["endpoint"] is None
+            and output["cleanup_pending"] is False, "provider inspect readback")
+    return {**output, "capacity_in_use": in_use, "retained_operation": False,
+            "command_uncertain": 0}
+
+
+def recover(path, checksum, expect_id, mode):
+    require(mode in {"check", "apply", "restore-precommit"}, "maintenance mode")
+    spec = read_manifest(path, checksum, expect_id)
+    pinned_file(spec["python"], interpreter=True)
+    paths = {role: pinned_file(spec[role]) for role in PINS if role != "python"}
+    require(spec["provider"]["sha256"] == PROVIDER_SHA256, "provider pin")
+    root, guards, archive_parent = [
+        private_path(spec[role]) for role in ("authority_root", "guards_root", "archive_parent")
+    ]
+    generations = root / "generations"
+    require(root.name == "android-host" and paths["host_config"] == root / "host.json"
+            and guards == root.parent / "guards"
+            and not archive_parent.is_relative_to(root.parent)
+            and not root.parent.is_relative_to(archive_parent), "authority or archive root")
+    for directory in (root, guards, generations, archive_parent):
+        private_directory(directory)
+    require(inode(archive_parent.lstat())[0] == spec["identities"]["generation"][0],
+            "archive filesystem")
+    original, archive = generations / expect_id, archive_parent / "generation"
+    record_path = archive_parent / "restore.json"
+    restoring = mode == "restore-precommit"
+    wanted_entries = {"restore.json"} if restoring else set()
+    entries = {item.name for item in archive_parent.iterdir()}
+    require(entries in ((wanted_entries, wanted_entries | {"generation"})
+                        if restoring else (wanted_entries,)), "archive contents")
+    current = archive if restoring and "generation" in entries else original
+    other = original if current == archive else archive
+    cli, module = pinned_modules(paths["provider"])
+    receipt = cli._read_receipt(paths["receipt"])
+    require(receipt.id == expect_id, "receipt identity")
+    store = module.AndroidLeases(root)
+    before, protected_ids, in_use = inspect_rows(store, receipt, spec, module)
+    marker = marker_for(expect_id)
+    protected = protected_custody(generations, guards, protected_ids)
+    output = cli.snapshot(root, store, before)
+    result = {**output, "capacity_in_use": in_use}
+    backup = {
+        "schema": MANIFEST_SCHEMA, "manifest_sha256": checksum, "original_row": before,
+        "marker": marker.decode("ascii"), "protected_custody": protected,
+    }
+    if restoring:
+        saved = read_private(record_path)
+        require(saved == wire(backup), "restore record")
+
+    with ExitStack() as stack:
+        ids = spec["identities"]
+        private_directory(current)
+        generation_fd = os.open(current, DIRECTORY_FLAGS)
+        stack.callback(os.close, generation_fd)
+        keeper = current / ".keeper"
+        guard_files = {guard_path(guards, port): ids["guards"][port] for port in PORTS}
+        files = {current: generation_fd}
+        if mode == "check":
+            for name, expected in {keeper: ids["keeper"], **guard_files}.items():
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW)
+                stack.callback(os.close, fd)
+                require(regular(os.fstat(fd)), "private file")
+                fd_matches(fd, name, expected)
+                files[name] = fd
+        else:
+            for name, expected in {keeper: ids["keeper"], **guard_files}.items():
+                files[name] = lock_file(stack, name, expected)
+        fds = list(files.values())
+        guard_fds = fds[2:]
+        verify_generation(current, other, fds, spec, guards)
+        guard_contents(guard_fds, marker, restoring=restoring)
+        if mode == "check":
+            return result
+        port_fds = stack.enter_context(reserve_ports())
+        proof = observe(spec, path, checksum, mode, files, port_fds)
+        verify_generation(current, other, fds, spec, guards)
+        guard_contents(guard_fds, marker, restoring=restoring)
+        inspect_rows(store, receipt, spec, module)
+        require(protected_custody(generations, guards, protected_ids) == protected,
+                "protected custody")
+        if restoring:
+            for fd in guard_fds:
+                if os.fstat(fd).st_size == 0:
+                    require(os.pwrite(fd, marker, 0) == len(marker), "restore marker write")
+                    os.fsync(fd)
+            if current == archive:
+                exclusive_move(archive, original)
+            verify_generation(original, archive, fds, spec, guards)
+            guard_contents(guard_fds, marker)
+            inspect_rows(store, receipt, spec, module)
+        else:
+            cli.write_private_receipt(record_path, backup)
+            exclusive_move(original, archive)
+            verify_generation(archive, original, fds, spec, guards)
+            guard_contents(guard_fds, marker)
+            for fd in guard_fds:
+                clear_marker(fd)
+            verify_generation(archive, original, fds, spec, guards)
+            require(all(os.fstat(fd).st_size == 0 for fd in guard_fds), "cleared guards")
+            pinned_file(spec["journal"])
+            expected = commit_release(store, receipt, spec, module)
+            result = readback(root, store, receipt, spec, cli, module, expected)
+            archived_files = {archive: fds[0], archive / ".keeper": fds[1], **{
+                name: files[name] for name in guard_files
+            }}
+            witness = observe(spec, path, checksum, "verify-released", archived_files, port_fds)
+            require(witness["operator_birth_us"] == proof["operator_birth_us"], "operator birth")
+            verify_generation(archive, original, fds, spec, guards)
+            require(all(os.fstat(fd).st_size == 0 for fd in guard_fds), "cleared guards readback")
+            pinned_file(spec["journal"])
+            result.update(witness_request_sha256=witness["request_sha256"],
+                          witness_observed_utc=witness["observed_utc"])
+        require(protected_custody(generations, guards, protected_ids) == protected,
+                "protected custody readback")
+        return {**result, "operator_birth_us": proof["operator_birth_us"],
+                "observer_request_sha256": proof["request_sha256"],
+                "observed_utc": proof["observed_utc"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--expect-id", required=True)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--apply", dest="mode", action="store_const", const="apply")
+    modes.add_argument("--restore-precommit", dest="mode", action="store_const",
+                       const="restore-precommit")
+    parser.set_defaults(mode="check")
+    args = parser.parse_args()
+    try:
+        require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
+                "run the approved interpreter with -I -S -B")
+        require(sys.platform == "darwin", "Darwin maintenance host required")
+        print(wire(recover(args.manifest, args.manifest_sha256, args.expect_id, args.mode))
+              .decode("ascii"), end="")
+        return 0
+    except RecoveryError as error:
+        print(f"Android quarantine recovery stopped: {error}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+        # Private paths, receipt secrets and raw database data stay in custody.
+        print("Android quarantine recovery stopped: inspect private checkpoint", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

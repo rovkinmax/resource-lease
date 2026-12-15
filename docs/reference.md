@@ -99,3 +99,44 @@ This version rejects the old top-level `--root` commands without accessing
 pool state. It does not migrate or delete old pool data. Use the original
 compatible binary and its original state directory to settle old leases or
 recover retained AVDs. Never retry an old pool receipt with `android acquire`.
+
+## OSM-195 generation 24 maintenance
+
+The standalone `scripts/recover-android-quarantine` entry handles the
+original generation 24 incident on the reviewed cooperative Mac account.
+The ordinary lease CLI still reports quarantine until its physical and
+database recovery is verified. Keep launch and registration frozen while
+the operator and independent witness qualify the maintenance window.
+
+Extract the script from the reviewed provider source revision into
+owner-only custody. Verify its approved hash and invoke it with the
+approved physical Python and `-I -S -B`. The private instance manifest
+binds the boot, original receipt and journal, the exact provider and
+observer, authority paths, file identities, and row digests. Read-only
+preflight uses the same instance and command without an action flag:
+
+```sh
+"$python" -I -S -B "$maintenance_script" \
+  --manifest "$manifest" --manifest-sha256 "$approved_manifest_sha256" \
+  --expect-id "$original_receipt_id"
+```
+
+Use `--apply` during the approved maintenance window. The entry holds
+the original keeper and five port guards and reserves both address
+families while the reviewed host observer checks original processes and
+resource handles. It writes `restore.json` in the empty private archive
+parent, archives the original generation on the same filesystem, and
+clears the checked markers on the original inodes. A short authenticated
+SQLite transaction changes the original row to `released` last. Verify
+release on the original receipt, the archived directory, the five guards,
+and preservation of quarantines 1 and 2. Retain both observer request
+digests from the result with the maintenance evidence. The original journal still
+records unknown app and system-log observations.
+
+After any interruption, retain the freeze and compare the original
+receipt, archived and original paths, marker bytes, and database row.
+The reviewed `--restore-precommit` action uses the same manifest and
+sealed record to restore the original directory and guard markers while
+the original row is still quarantined. A committed release requires
+independent readback of the complete expected terminal state. Keep the
+sealed record and the original evidence private.
